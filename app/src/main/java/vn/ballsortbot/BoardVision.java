@@ -12,21 +12,83 @@ final class BoardVision {
         int tapX() { return (int) Math.round(x); }
         int tapY() { return (int) Math.round(y + (43 + 20 * (capacity - 1)) * scale); }
     }
-    record ColorSample(double red, double green, double blue) {
+    record Hud(int x, int y, double scale) {
+        boolean covers(int px, int py) {
+            double dx = (px - x) / scale, dy = (py - y) / scale;
+            if (dx < -108 || dx > 15 || dy < -56 || dy > 22) return false;
+            boolean counters = dx >= -89 && (Math.abs(dy) <= 12 || Math.abs(dy + 38) <= 12);
+            boolean buttons = dx >= -15 && (Math.abs(dy) <= 16 || Math.abs(dy + 38) <= 16);
+            double ticketX = dx + 86;
+            boolean ticket = Math.abs(ticketX + dy) <= 16 && Math.abs(ticketX - dy) <= 26;
+            boolean coin = Math.hypot(dx + 90, dy + 38) <= 16;
+            return counters || buttons || ticket || coin;
+        }
+
+        int tapY(Tube tube) {
+            if (!covers(tube.tapX(), tube.tapY())) return tube.tapY();
+            for (int slot = 0; slot < tube.capacity; slot++) {
+                int py = at(tube.y + (43 + 46 * (tube.capacity - slot - 1)) * tube.scale);
+                if (!covers(tube.tapX(), py)) return py;
+            }
+            return -1;
+        }
+    }
+
+    record ColorSample(double red, double green, double blue, boolean peripheral) {
         double distance(ColorSample other) {
             double r = red - other.red, g = green - other.green, b = blue - other.blue;
+            if (peripheral || other.peripheral) {
+                double light = Math.max(-0.14, Math.min(0.14, (r + g + b) / 3));
+                r -= light;
+                g -= light;
+                b -= light;
+            }
             return Math.sqrt(r * r + g * g + b * b);
         }
     }
-    record Layout(List<Tube> tubes, List<Tube> locked, List<ColorSample> palette, int height, Solver.Rules rules) {}
+    record Layout(List<Tube> tubes, List<Tube> locked, List<ColorSample> palette, int height, Solver.Rules rules, Hud hud) {}
     record Reading(Layout layout, int[][] board) {}
 
     private final int[] pixels;
     private final int height;
+    private final Hud hud;
 
     BoardVision(int[] pixels, int height) {
         this.pixels = pixels;
         this.height = height;
+        this.hud = locateHud();
+    }
+
+    private Hud locateHud() {
+        int sumX = 0, sumY = 0, hits = 0;
+        for (int y = 50; y < height / 2; y++) {
+            for (int x = 80; x < 175; x++) {
+                if (min(rgb(x, y)) < 225) continue;
+                double scale = x / 129.0;
+                if (min(rgb(x, y - at(4 * scale))) < 220 || min(rgb(x + at(4 * scale), y)) < 220) continue;
+                int left = rgb(x - at(9 * scale), y), right = rgb(x + at(9 * scale), y);
+                if (!greenButton(left) || !greenButton(right)) continue;
+                int blue = rgb(at(0.32 * x), y + at(5 * scale));
+                int gold = rgb(at(0.30 * x), y - at(38 * scale));
+                if ((blue & 255) - ((blue >> 16) & 255) < 50
+                        || ((gold >> 16) & 255) - (gold & 255) < 80) continue;
+                sumX += x;
+                sumY += y;
+                hits++;
+            }
+        }
+        if (hits == 0) return null;
+        int x = at((double) sumX / hits);
+        return new Hud(x, at((double) sumY / hits), x / 129.0);
+    }
+
+    private static boolean greenButton(int rgb) {
+        int g = (rgb >> 8) & 255;
+        return g > 105 && g - ((rgb >> 16) & 255) > 65 && g - (rgb & 255) > 65;
+    }
+
+    private boolean covered(int x, int y) {
+        return hud != null && hud.covers(x, y);
     }
 
     Reading read(Layout known) {
@@ -51,6 +113,7 @@ final class BoardVision {
         int[][] board = new int[tubes.size()][];
         int[] counts = new int[tubes.stream().mapToInt(Tube::capacity).sum()];
         int hidden = 0;
+        int blindTube = -1, blindSlot = -1;
         boolean[] sealed = new boolean[tubes.size()];
         for (int i = 0; i < tubes.size(); i++) {
             Tube tube = tubes.get(i);
@@ -65,6 +128,13 @@ final class BoardVision {
                         if (gap) return null;
                         balls.add(Solver.UNKNOWN);
                         hidden++;
+                        continue;
+                    }
+                    if (fullyCovered(tube, slot)) {
+                        if (gap || blindTube >= 0) return null;
+                        blindTube = i;
+                        blindSlot = slot;
+                        balls.add(-2);
                         continue;
                     }
                     gap = true;
@@ -83,12 +153,43 @@ final class BoardVision {
             board[i] = balls.stream().mapToInt(Integer::intValue).toArray();
             // A stopper covers the center of the glass lip only after the tube is full.
             if (!balls.isEmpty() && balls.get(balls.size() - 1) == Solver.UNKNOWN) return null;
-            sealed[i] = balls.size() == capacity && balls.stream().distinct().count() == 1 && cork(tube);
-            if (!rim(tube) && !sealed[i]) return null;
+
         }
         if (palette.isEmpty()) return null;
         int[] totals = Arrays.copyOf(counts, palette.size());
         int[] capacities = known == null ? tubes.stream().mapToInt(Tube::capacity).toArray() : known.rules.capacities();
+        if (blindTube >= 0) {
+            // Resolve a single fully obscured slot only when inventory determines it.
+            // A hidden-color game cannot tell us which color is missing yet.
+            if (hidden > 0 || (known != null && known.rules.hidden() > 0)) return null;
+            int missing = -1;
+            for (int c = 0; c < totals.length; c++) {
+                int deficit;
+                if (known != null) deficit = known.rules.totals()[c] - totals[c];
+                else {
+                    for (int capacity : capacities) if (capacity != capacities[0]) return null;
+                    if (capacities[0] == 1) return null;
+                    deficit = (capacities[0] - totals[c] % capacities[0]) % capacities[0];
+                }
+                if (deficit == 0) continue;
+                if (deficit != 1 || missing >= 0) return null;
+                missing = c;
+            }
+            int[] obscured = board[blindTube];
+            if (missing >= 0) {
+                obscured[blindSlot] = missing;
+                totals[missing]++;
+            } else if (blindSlot == obscured.length - 1) {
+                board[blindTube] = Arrays.copyOf(obscured, blindSlot);
+            } else return null;
+        }
+        for (int i = 0; i < tubes.size(); i++) {
+            Tube tube = tubes.get(i);
+            int[] balls = board[i];
+            sealed[i] = balls.length == tube.capacity && cork(tube)
+                    && Arrays.stream(balls).allMatch(color -> color == balls[0]);
+            if (!rim(tube) && !sealed[i] && !coveredRim(tube)) return null;
+        }
         if (known != null) {
             Solver.Rules before = known.rules;
             if (hidden > before.hidden() || Arrays.stream(totals).sum() + hidden
@@ -117,7 +218,7 @@ final class BoardVision {
             }
         }
         Layout layout = new Layout(List.copyOf(tubes), List.copyOf(locked), List.copyOf(palette),
-                height, new Solver.Rules(capacities, totals, hidden, sealed));
+                height, new Solver.Rules(capacities, totals, hidden, sealed), hud);
         return new Reading(layout, board);
     }
 
@@ -147,6 +248,7 @@ final class BoardVision {
             double median = widths[widths.length / 2];
             tubes.removeIf(tube -> Math.abs(tube.scale - median) > median * 0.15);
         }
+        recoverCoveredRims(tubes);
         tubes.sort(Comparator.comparingInt(Tube::y));
         for (int start = 0; start < tubes.size();) {
             Tube first = tubes.get(start);
@@ -156,6 +258,33 @@ final class BoardVision {
             start = end;
         }
         return tubes;
+    }
+
+    private boolean coveredRim(Tube tube) {
+        for (int dx = -32; dx <= 32; dx += 4) {
+            if (covered(at(tube.x + dx * tube.scale), tube.y)) return true;
+        }
+        return false;
+    }
+
+    private void recoverCoveredRims(List<Tube> tubes) {
+        if (hud == null) return;
+        for (Tube row : List.copyOf(tubes)) {
+            if (Math.abs(row.y - hud.y) > 60 * hud.scale) continue;
+            for (int x = 0; x <= hud.x + 16 * hud.scale + 34 * row.scale; x++) {
+                Tube candidate = new Tube(x, row.y, row.scale, row.capacity);
+                if (!coveredRim(candidate) || insideDetectedTube(tubes, x, row.y)) continue;
+                // Measure the walls below the counters and verify the curved bottom.
+                int y = at(row.y + (43 + 46 * (row.capacity - 1) - 10) * row.scale);
+                int span = at(63 * row.scale);
+                int left = locateWall(x, span, y, -1), right = locateWall(x, span, y, 1);
+                if (left < 0 || right < 0) continue;
+                double width = (right - left) / 48.0;
+                Tube tube = new Tube((left + right) / 2.0, row.y, width, row.capacity);
+                if (Math.abs(width - row.scale) <= row.scale * 0.09 && coveredRim(tube)
+                        && !insideDetectedTube(tubes, tube.x, tube.y) && body(tube)) tubes.add(tube);
+            }
+        }
     }
 
     private boolean insideDetectedTube(List<Tube> tubes, double x, int y) {
@@ -177,6 +306,8 @@ final class BoardVision {
         int gap = 0;
         Tube probe = new Tube((left + right) / 2.0, capped ? y + at(10 * scale) : y, scale, 1);
         for (int dy = 30; dy < 46 * maxCapacity; dy += 4) {
+            int probeY = at(probe.y + dy * scale);
+            if (covered(left, probeY) || covered(right, probeY)) { gap = 0; continue; }
             if (edge(probe, -24, dy, 3, 0) || edge(probe, 24, dy, 3, 0)) gap = 0;
             else if (++gap >= 4) {
                 maxCapacity = Math.min(maxCapacity, 1 + dy / 46);
@@ -219,11 +350,16 @@ final class BoardVision {
 
     private boolean body(Tube tube) {
         int extension = 46 * (tube.capacity - 4);
-        int sidePairs = 0;
+        int sidePairs = 0, obscured = 0;
         for (int dy = 30; dy <= 180 + extension; dy += 15) {
+            int y = at(tube.y + dy * tube.scale);
+            if (covered(at(tube.x - 24 * tube.scale), y) || covered(at(tube.x + 24 * tube.scale), y)) {
+                obscured++;
+                continue;
+            }
             if (edge(tube, -24, dy, 2, 3) && edge(tube, 24, dy, 2, 3)) sidePairs++;
         }
-        return sidePairs >= Math.max(1, 9 + extension / 15)
+        return sidePairs >= Math.max(1, 9 + extension / 15 - obscured)
                 && edge(tube, -24, 162 + extension, 3, 3) && edge(tube, 24, 162 + extension, 3, 3)
                 && edge(tube, 0, 205 + extension, 1, 11)
                 && edge(tube, -17, 197 + extension, 3, 10) && edge(tube, 17, 197 + extension, 3, 10);
@@ -244,7 +380,7 @@ final class BoardVision {
     private boolean corkPixel(int x, int y) {
         int rgb = rgb(x, y);
         int red = (rgb >> 16) & 255, green = (rgb >> 8) & 255, blue = rgb & 255;
-        return red >= 150 && red - green >= 30 && red - green <= 100 && green - blue >= 28 && blue >= 42;
+        return !covered(x, y) && red >= 150 && red - green >= 30 && red - green <= 100 && green - blue >= 28 && blue >= 42;
     }
 
     private boolean edge(Tube tube, int dx, int dy, int toleranceX, int toleranceY) {
@@ -265,12 +401,14 @@ final class BoardVision {
         int offset = 23 * (tube.capacity - 4);
         for (int dy = 82 + offset; dy <= 120 + offset; dy += 2) {
             for (int dx = -13; dx <= 13; dx += 2) {
-                int rgb = rgb(at(tube.x + dx * tube.scale), at(tube.y + dy * tube.scale));
+                int x = at(tube.x + dx * tube.scale), y = at(tube.y + dy * tube.scale);
+                if (covered(x, y)) continue;
+                int rgb = rgb(x, y);
                 if (min(rgb) >= 190 && max(rgb) - min(rgb) < 30) white++;
                 total++;
             }
         }
-        return white > total * 0.25;
+        return total >= 12 && white > total * 0.25;
     }
 
     private boolean questionBall(Tube tube, int slot) {
@@ -278,7 +416,9 @@ final class BoardVision {
         int neutral = 0, white = 0, samples = 0;
         for (int dy = -12; dy <= 12; dy += 2) {
             for (int dx = -12; dx <= 12; dx += 2) {
-                int pixel = rgb(at(tube.x + dx * tube.scale), at(tube.y + (center + dy) * tube.scale));
+                int x = at(tube.x + dx * tube.scale), y = at(tube.y + (center + dy) * tube.scale);
+                if (covered(x, y)) continue;
+                int pixel = rgb(x, y);
                 samples++;
                 if (max(pixel) - min(pixel) > 22) continue;
                 if (min(pixel) >= 70 && max(pixel) < 205) neutral++;
@@ -288,13 +428,39 @@ final class BoardVision {
         return neutral > samples * 0.60 && white >= 4;
     }
 
+    private boolean fullyCovered(Tube tube, int slot) {
+        int center = 43 + 46 * (tube.capacity - 1 - slot);
+        if (!covered(tube.tapX(), at(tube.y + center * tube.scale))) return false;
+        int visible = 0;
+        for (int dy = -18; dy <= 18; dy += 2) {
+            for (int dx = -18; dx <= 18; dx += 2) {
+                if (dx * dx + dy * dy <= 18 * 18
+                        && !covered(at(tube.x + dx * tube.scale), at(tube.y + (center + dy) * tube.scale))
+                        && ++visible >= 4) return false;
+            }
+        }
+        return true;
+    }
+
     private ColorSample ball(Tube tube, int slot) {
+        int center = at(tube.y + (43 + 46 * (tube.capacity - 1 - slot)) * tube.scale);
+        boolean overlap = false;
+        if (hud != null && Math.abs(center - hud.y) < 60 * hud.scale + 8 * tube.scale) {
+            for (int dy = -5; dy <= 5 && !overlap; dy += 5) {
+                for (int dx = -8; dx <= 8 && !overlap; dx += 4) {
+                    overlap = covered(at(tube.x + dx * tube.scale), at(center + dy * tube.scale));
+                }
+            }
+        }
+        int radiusX = overlap ? 18 : 8, radiusY = overlap ? 18 : 5;
         int colored = 0, total = 0;
         double red = 0, green = 0, blue = 0;
-        for (int dy = -5; dy <= 5; dy += 2) {
-            for (int dx = -8; dx <= 8; dx += 2) {
+        for (int dy = -radiusY; dy <= radiusY; dy += 2) {
+            for (int dx = -radiusX; dx <= radiusX; dx += 2) {
                 int y = at(tube.y + (43 + 46 * (tube.capacity - 1 - slot) + dy) * tube.scale);
-                int rgb = rgb(at(tube.x + dx * tube.scale), y);
+                int x = at(tube.x + dx * tube.scale);
+                if (overlap && (dx * dx + dy * dy > 18 * 18 || covered(x, y))) continue;
+                int rgb = rgb(x, y);
                 total++;
                 int min = min(rgb), max = max(rgb);
                 if (max < 74 || max - min < 34 || (max - min) * 3 < max) continue;
@@ -306,8 +472,8 @@ final class BoardVision {
                 blue += (rgb & 255) / divisor;
             }
         }
-        if (colored * 5 < total * 4) return null;
-        return new ColorSample(red / colored, green / colored, blue / colored);
+        if (colored < 4 || colored * 5 < total * 4) return null;
+        return new ColorSample(red / colored, green / colored, blue / colored, overlap);
     }
 
     private static int closest(ColorSample sample, List<ColorSample> palette) {
@@ -325,7 +491,7 @@ final class BoardVision {
 
     private boolean gray(int x, int y) {
         int rgb = rgb(x, y);
-        return min(rgb) >= 55 && max(rgb) <= 189 && max(rgb) - min(rgb) <= 18;
+        return !covered(x, y) && min(rgb) >= 55 && max(rgb) <= 189 && max(rgb) - min(rgb) <= 18;
     }
 
     private int rgb(int x, int y) {

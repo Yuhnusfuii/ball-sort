@@ -297,9 +297,15 @@ public final class BotService extends AccessibilityService {
     private void tap(Run run, int index, Runnable next) {
         if (!stillInGame(run)) return;
         BoardVision.Tube tube = run.layout.tubes().get(index);
+        BoardVision.Hud hud = run.layout.hud();
+        int tapY = hud == null ? tube.tapY() : hud.tapY(tube);
+        if (tapY < 0) {
+            reportAndStop(run, "TUBE_OBSCURED", "Thanh vé đang che điểm chạm của ống.");
+            return;
+        }
         Path path = new Path();
         path.moveTo(tube.tapX() * run.screenWidth / (float) BoardVision.WIDTH,
-                tube.tapY() * run.screenHeight / (float) run.layout.height());
+                tapY * run.screenHeight / (float) run.layout.height());
         GestureDescription gesture = new GestureDescription.Builder()
                 .addStroke(new GestureDescription.StrokeDescription(path, 0, 40)).build();
         GestureResultCallback callback = new GestureResultCallback() {

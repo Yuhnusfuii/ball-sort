@@ -41,6 +41,7 @@ public final class PreviewTest {
                 require(vision(copy).read(reading.layout()) == null, "Reject obscured board");
             }
         }
+        ticketOverlay(scaled(input, height, 1));
         if (args.length > 1) {
             BufferedImage cappedInput = ImageIO.read(new File(args[1]));
             for (double scale : new double[]{1, 0.84, 0.7, 1.11}) {
@@ -79,6 +80,43 @@ public final class PreviewTest {
                 require(Arrays.deepEquals(expected, frame.read(reading.layout()).board()), "Reuse five-slot layout");
                 solve(reading.board(), false, reading.layout().rules());
                 solve(reading.board(), true, reading.layout().rules());
+            }
+        }
+    }
+
+    private static void ticketOverlay(BufferedImage source) {
+        for (int centerX : new int[]{43, 85, 126}) {
+            for (int rimY : new int[]{88, 142, 148, 155, 185, 193}) {
+                checkTicketOverlay(source, centerX, rimY);
+            }
+        }
+    }
+
+    private static void checkTicketOverlay(BufferedImage source, int centerX, int rimY) {
+        BufferedImage screen = new BufferedImage(source.getWidth(), source.getHeight(), BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = screen.createGraphics();
+        g.setColor(new Color(31, 31, 31));
+        g.fillRect(0, 0, screen.getWidth(), screen.getHeight());
+        g.drawImage(source, centerX - 39, rimY - 9, centerX + 273, rimY + 462, 74, 285, 386, 756, null);
+        g.dispose();
+        drawCounters(source, screen);
+        BoardVision frame = vision(screen);
+        BoardVision.Reading read = frame.read(null);
+        require(read != null && read.layout().hud() != null && Arrays.deepEquals(read.board(), SAMPLE),
+                "Read board under ticket at x=" + centerX + " y=" + rimY + " " + (read == null ? "null" : Arrays.deepToString(read.board())));
+        require(Arrays.deepEquals(frame.read(read.layout()).board(), SAMPLE), "Verify under ticket");
+        for (BoardVision.Tube tube : read.layout().tubes()) {
+            int tap = read.layout().hud().tapY(tube);
+            require(tap >= 0 && !read.layout().hud().covers(tube.tapX(), tap), "Tap clear of ticket");
+        }
+    }
+
+    private static void drawCounters(BufferedImage source, BufferedImage screen) {
+        // Composite the game's coin and ticket HUD over the translated tubes.
+        for (int y = 136; y < 212; y++) {
+            for (int x = 21; x < 146; x++) {
+                int px = source.getRGB(x, y);
+                if (Math.max((px >> 16) & 255, Math.max((px >> 8) & 255, px & 255)) > 48) screen.setRGB(x, y, px);
             }
         }
     }
@@ -206,6 +244,20 @@ public final class PreviewTest {
             BoardVision.Reading reading = frame.read(null);
             require(reading != null, "Read tall tubes at " + scale);
             int[][] expected = {{0,0,0,0,0,0},{1,1,1,1,1,1,1,1},{0,2},{0,2},{3,3,3,3,3,3,3,3},{2,2,2,2,2,2}};
+            if (scale == 1) {
+                BufferedImage source = scaled(tall, height, 1);
+                BufferedImage overlap = new BufferedImage(source.getWidth(), height, BufferedImage.TYPE_INT_RGB);
+                Graphics2D g = overlap.createGraphics();
+                g.drawImage(source, 0, 62, 460, 416, 0, 338, 460, 692, null);
+                g.dispose();
+                drawCounters(source, overlap);
+                BoardVision view = vision(overlap);
+                BoardVision.Reading withTicket = view.read(null);
+                require(withTicket != null && Arrays.deepEquals(expected, withTicket.board()),
+                        "Eight-slot tube with top purple ball behind ticket");
+                require(Arrays.deepEquals(expected, view.read(withTicket.layout()).board()), "Verify tall board under ticket");
+                solve(withTicket.board(), true, withTicket.layout().rules());
+            }
             require(Arrays.deepEquals(expected, reading.board()), "All eight slots " + Arrays.deepToString(reading.board()));
             require(reading.layout().locked().size() == 1, "Tall locked tube");
             solve(expected, true, reading.layout().rules());

@@ -30,7 +30,7 @@ public final class PreviewTest {
             require(Arrays.deepEquals(SAMPLE, reading.board()), "Tube contents " + Arrays.deepToString(reading.board()));
             require(Arrays.deepEquals(SAMPLE, vision.read(reading.layout()).board()), "Reuse calibrated layout");
             for (boolean group : new boolean[] {false, true}) {
-                solve(reading.board(), group, 4);
+                solve(reading.board(), group, reading.layout().rules());
             }
             if (scale == 1) {
                 testMovement(copy, reading);
@@ -51,25 +51,43 @@ public final class PreviewTest {
                         "Read capped tube with existing layout at scale " + scale);
                 BoardVision.Reading resumed = capped.read(null);
                 require(resumed != null && resumed.layout().locked().size() == 1
-                        && resumed.board().length == 7 && Solver.isComplete(resumed.board()[1], 4),
+                        && resumed.board().length == 7 && resumed.layout().rules().complete(resumed.board()[1], 1),
                         "Resume a board with a capped tube at scale " + scale);
-                solve(continued.board(), false, 4);
-                solve(resumed.board(), true, 4);
+                solve(continued.board(), false, continued.layout().rules());
+                solve(resumed.board(), true, resumed.layout().rules());
             }
         }
+        if (args.length > 3) adventure(ImageIO.read(new File(args[3])), height);
         if (args.length > 2) {
             BufferedImage five = ImageIO.read(new File(args[2]));
             int[][] expected = {{0, 1, 2, 2, 2}, {2, 1, 2, 1, 0}, {1, 0, 1, 0, 0}, {}, {}};
             for (double scale : new double[]{1, 0.84, 0.7}) {
                 BoardVision frame = vision(scaled(five, height, scale));
                 BoardVision.Reading reading = frame.read(null);
-                require(reading != null && reading.layout().capacity() == 5 && reading.layout().locked().size() == 1,
+                require(reading != null && reading.layout().tubes().get(0).capacity() == 5 && reading.layout().locked().size() == 1,
                         "Detect five-slot Classic board at " + scale);
                 require(Arrays.deepEquals(expected, reading.board()), "Read all five slots");
                 require(Arrays.deepEquals(expected, frame.read(reading.layout()).board()), "Reuse five-slot layout");
-                solve(reading.board(), false, 5);
-                solve(reading.board(), true, 5);
+                solve(reading.board(), false, reading.layout().rules());
+                solve(reading.board(), true, reading.layout().rules());
             }
+        }
+    }
+
+    private static void adventure(BufferedImage input, int height) {
+        for (double scale : new double[]{1, 0.84, 0.7}) {
+            BoardVision frame = vision(scaled(input, height, scale));
+            BoardVision.Reading reading = frame.read(null);
+            require(reading != null, "Read Adventure at scale " + scale);
+            Solver.Rules rules = reading.layout().rules();
+            require(Arrays.equals(rules.capacities(), new int[]{4,4,4,3,2,1}), "Adventure capacities "
+                    + Arrays.toString(rules.capacities()));
+            int[][] expected = {{0,1,0,2},{},{},{0,0,2},{1,3},{2}};
+            require(Arrays.deepEquals(expected, reading.board()), "Adventure colors " + Arrays.deepToString(reading.board()));
+            require(reading.layout().locked().size() == 1, "Skip locked Adventure tube");
+            require(Arrays.deepEquals(expected, frame.read(reading.layout()).board()), "Verify Adventure frame");
+            solve(expected, true, rules);
+            solve(expected, false, rules);
         }
     }
 
@@ -110,11 +128,12 @@ public final class PreviewTest {
         require(moved != null && Arrays.deepEquals(next, moved.board()), "Verify a changed board using the same palette");
     }
 
-    private static void solve(int[][] initial, boolean group, int capacity) {
-        List<Solver.Move> moves = Solver.solve(initial, group, capacity);
+    private static void solve(int[][] initial, boolean group, Solver.Rules rules) {
+        List<Solver.Move> moves = Solver.solve(initial, group, rules);
         require(moves != null && !moves.isEmpty(), "Find solution");
         int[][] board = initial;
         for (Solver.Move move : moves) {
+            int capacity = rules.capacities()[move.to()];
             int[] source = board[move.from()];
             int[] destination = board[move.to()];
             require(source.length > 0 && destination.length < capacity
@@ -122,7 +141,7 @@ public final class PreviewTest {
                     "Legal move");
             board = Solver.apply(board, move, group, capacity);
         }
-        require(Solver.isSolved(board, capacity), "Solve board");
+        require(rules.solved(board), "Solve board");
     }
 
     private static void require(boolean condition, String message) {

@@ -42,7 +42,7 @@ public final class MainActivity extends Activity {
         content.addView(title);
 
         TextView help = new TextView(this);
-        help.setText("Bật Ball Sort Bot trong Trợ năng. Mở một màn Classic và bấm Chạy trên nút nổi. Bot tự dừng sau màn đó. Sang màn mới, bấm Chạy lần nữa.\n\nBot nhận dạng các ống bốn hoặc năm viên giống ảnh mẫu. Ảnh màn hình chỉ được xử lý trong bộ nhớ.");
+        help.setText("Bật Ball Sort Bot trong Trợ năng. Mở một màn Classic hoặc Adventure và bấm Chạy trên nút nổi. Bot tự dừng sau màn đó. Sang màn mới, bấm Chạy lần nữa.\n\nBot nhận dạng các ống từ một đến năm viên giống ảnh mẫu. Ảnh màn hình chỉ được xử lý trong bộ nhớ.");
         help.setTextSize(17);
         help.setTextColor(Color.rgb(49, 67, 83));
         help.setPadding(0, pad / 2, 0, pad);

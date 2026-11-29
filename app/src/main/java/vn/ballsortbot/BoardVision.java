@@ -1,14 +1,16 @@
 package vn.ballsortbot;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 
 final class BoardVision {
     static final int WIDTH = 460;
+    private static final double[] WALL_PROBES = {1.0, 0.55, 0.40, 0.75};
     record Tube(double x, int y, double scale, int capacity) {
         int tapX() { return (int) Math.round(x); }
-        int tapY() { return (int) Math.round(y + 105 * scale); }
+        int tapY() { return (int) Math.round(y + (43 + 20 * (capacity - 1)) * scale); }
     }
     record ColorSample(double red, double green, double blue) {
         double distance(ColorSample other) {
@@ -16,7 +18,7 @@ final class BoardVision {
             return Math.sqrt(r * r + g * g + b * b);
         }
     }
-    record Layout(List<Tube> tubes, List<Tube> locked, List<ColorSample> palette, int height, int capacity) {}
+    record Layout(List<Tube> tubes, List<Tube> locked, List<ColorSample> palette, int height, Solver.Rules rules) {}
     record Reading(Layout layout, int[][] board) {}
 
     private final int[] pixels;
@@ -28,18 +30,12 @@ final class BoardVision {
     }
 
     Reading read(Layout known) {
-        if (known != null) return read(known, known.capacity());
-        Reading four = read(null, 4);
-        return four != null ? four : read(null, 5);
-    }
-
-    private Reading read(Layout known, int capacity) {
         if (height < WIDTH || (known != null && known.height != height)) return null;
         List<Tube> tubes = new ArrayList<>();
         List<Tube> locked = new ArrayList<>();
         List<ColorSample> palette = known == null ? new ArrayList<>() : known.palette;
         if (known == null) {
-            List<Tube> found = findTubes(capacity);
+            List<Tube> found = findTubes();
             if (found.size() < 3 || found.size() > 24) return null;
             for (Tube tube : found) {
                 (hasLock(tube) ? locked : tubes).add(tube);
@@ -56,6 +52,7 @@ final class BoardVision {
         int[] counts = new int[24];
         for (int i = 0; i < tubes.size(); i++) {
             Tube tube = tubes.get(i);
+            int capacity = tube.capacity;
             if (!body(tube) || hasLock(tube)) return null;
             List<Integer> balls = new ArrayList<>(capacity);
             boolean gap = false;
@@ -73,22 +70,31 @@ final class BoardVision {
                     palette.add(color);
                 }
                 balls.add(index);
-                if (++counts[index] > capacity) return null;
+                if (++counts[index] > 5) return null;
             }
             board[i] = balls.stream().mapToInt(Integer::intValue).toArray();
             // A stopper covers the center of the glass lip only after the tube is full.
-            if (!rim(tube) && !(Solver.isComplete(board[i], capacity) && cork(tube))) return null;
+            if (!rim(tube) && !(balls.size() == capacity && balls.stream().distinct().count() == 1 && cork(tube))) return null;
         }
         if (palette.isEmpty()) return null;
-        for (int i = 0; i < palette.size(); i++) {
-            if (counts[i] != capacity) return null;
+        int[] totals = Arrays.copyOf(counts, palette.size());
+        Layout layout = known;
+        if (layout == null) {
+            int[] capacities = tubes.stream().mapToInt(Tube::capacity).toArray();
+            int[] available = new int[6];
+            for (int capacity : capacities) available[capacity]++;
+            for (int total : totals) {
+                if (--available[total] < 0) return null;
+            }
+            layout = new Layout(List.copyOf(tubes), List.copyOf(locked), List.copyOf(palette),
+                    height, new Solver.Rules(capacities, totals));
+        } else if (!Arrays.equals(totals, layout.rules.totals())) {
+            return null;
         }
-        Layout layout = known == null ? new Layout(List.copyOf(tubes), List.copyOf(locked),
-                List.copyOf(palette), height, capacity) : known;
         return new Reading(layout, board);
     }
 
-    private List<Tube> findTubes(int capacity) {
+    private List<Tube> findTubes() {
         List<Tube> tubes = new ArrayList<>();
         for (int y = height / 8; y < height * 9 / 10; y++) {
             int x = 0;
@@ -100,19 +106,21 @@ final class BoardVision {
                 int length = x - start;
                 if (length < 22 || length > 113) continue;
                 double center = (start + x - 1) / 2.0;
-                int sideY = y + length;
-                int left = locateWall(center, length, sideY, -1);
-                int right = locateWall(center, length, sideY, 1);
-                if (left < 0 || right < 0) continue;
-                double scale = (right - left) / 48.0;
-                if (capped && (length < 53 * scale || length > 65 * scale)) continue;
-                Tube tube = new Tube((left + right) / 2.0, capped ? y + at(10 * scale) : y, scale, capacity);
-                if ((capped ? cork(tube) && body(tube) : outline(tube)) && tubes.stream().noneMatch(existing ->
-                        Math.abs(existing.x - tube.x) < 20 * tube.scale
-                        && Math.abs(existing.y - tube.y) < 16 * tube.scale)) {
-                    tubes.add(tube);
+                Tube detected = null;
+                for (double fraction : WALL_PROBES) {
+                    if (detected != null) break;
+                    detected = detectTube(center, length, y, y + at(length * fraction), capped);
                 }
+                if (detected == null) continue;
+                Tube tube = detected;
+                if (tubes.stream().noneMatch(existing -> Math.abs(existing.x - tube.x) < 20 * tube.scale
+                        && Math.abs(existing.y - tube.y) < 16 * tube.scale)) tubes.add(tube);
             }
+        }
+        if (tubes.size() >= 3) {
+            double[] widths = tubes.stream().mapToDouble(Tube::scale).sorted().toArray();
+            double median = widths[widths.length / 2];
+            tubes.removeIf(tube -> Math.abs(tube.scale - median) > median * 0.15);
         }
         tubes.sort(Comparator.comparingInt((Tube tube) -> {
             // Group cap tops in the same row even when their antialiasing differs.
@@ -120,6 +128,19 @@ final class BoardVision {
                     .mapToInt(Tube::y).min().orElse(tube.y);
         }).thenComparingDouble(Tube::x));
         return tubes;
+    }
+
+    private Tube detectTube(double center, int length, int y, int sideY, boolean capped) {
+        int left = locateWall(center, length, sideY, -1);
+        int right = locateWall(center, length, sideY, 1);
+        if (left < 0 || right < 0) return null;
+        double scale = (right - left) / 48.0;
+        if (capped && (length < 53 * scale || length > 65 * scale)) return null;
+        for (int capacity = 5; capacity >= 1; capacity--) {
+            Tube tube = new Tube((left + right) / 2.0, capped ? y + at(10 * scale) : y, scale, capacity);
+            if (capped ? cork(tube) && body(tube) : outline(tube)) return tube;
+        }
+        return null;
     }
 
     private int locateWall(double center, int length, int y, int sign) {
@@ -147,9 +168,11 @@ final class BoardVision {
         int extension = 46 * (tube.capacity - 4);
         int sidePairs = 0;
         for (int dy = 30; dy <= 180 + extension; dy += 15) {
-            if (edge(tube, -24, dy, 2, 0) && edge(tube, 24, dy, 2, 0)) sidePairs++;
+            if (edge(tube, -24, dy, 2, 3) && edge(tube, 24, dy, 2, 3)) sidePairs++;
         }
-        return sidePairs >= 9 + extension / 15 && edge(tube, 0, 205 + extension, 1, 11)
+        return sidePairs >= Math.max(1, 9 + extension / 15)
+                && edge(tube, -24, 162 + extension, 3, 3) && edge(tube, 24, 162 + extension, 3, 3)
+                && edge(tube, 0, 205 + extension, 1, 11)
                 && edge(tube, -17, 197 + extension, 3, 10) && edge(tube, 17, 197 + extension, 3, 10);
     }
 

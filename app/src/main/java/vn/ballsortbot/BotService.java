@@ -135,7 +135,7 @@ public final class BotService extends AccessibilityService {
             return;
         }
         if (target.equals(getPackageName()) || target.equals("com.android.settings")) {
-            show("Hãy mở màn Classic trong game trước.");
+            show("Hãy mở màn chơi trong game trước.");
             return;
         }
         Run run = new Run(target);
@@ -157,14 +157,14 @@ public final class BotService extends AccessibilityService {
             } else if (SystemClock.uptimeMillis() < deadline) {
                 main.postDelayed(() -> readStart(run, deadline, frame), FRAME_DELAY_MS);
             } else {
-                reportAndStop(run, "BOARD_NOT_RECOGNIZED", "Chưa nhận ra bàn chơi Classic ổn định.");
+                reportAndStop(run, "BOARD_NOT_RECOGNIZED", "Chưa nhận ra bàn chơi ổn định.");
             }
         });
     }
 
     private void plan(Run run, int[][] board) {
         long confirmedAt = SystemClock.uptimeMillis();
-        if (Solver.isSolved(board, run.layout.capacity())) {
+        if (run.layout.rules().solved(board)) {
             stop("Đã xếp xong màn này.");
             return;
         }
@@ -172,10 +172,10 @@ public final class BotService extends AccessibilityService {
             boolean plannedGroup = !Boolean.FALSE.equals(run.group);
             List<Solver.Move> solution;
             try {
-                solution = Solver.solve(board, plannedGroup, run.layout.capacity());
+                solution = Solver.solve(board, plannedGroup, run.layout.rules());
                 if (solution == null && run.group == null) {
                     plannedGroup = false;
-                    solution = Solver.solve(board, false, run.layout.capacity());
+                    solution = Solver.solve(board, false, run.layout.rules());
                 }
             } catch (RuntimeException error) {
                 main.post(() -> reportAndStop(run, "SOLVER_ERROR",
@@ -222,10 +222,10 @@ public final class BotService extends AccessibilityService {
         Solver.Move move = solution.get(index);
         run.moves++;
         run.lastMove = move;
-        int[][] single = Boolean.TRUE.equals(run.group) ? null : Solver.apply(board, move, false, run.layout.capacity());
-        int[][] group = Boolean.FALSE.equals(run.group) ? null : Solver.apply(board, move, true, run.layout.capacity());
-        boolean completesTube = (single != null && Solver.isComplete(single[move.to()], run.layout.capacity()))
-                || (group != null && Solver.isComplete(group[move.to()], run.layout.capacity()));
+        int[][] single = Boolean.TRUE.equals(run.group) ? null : Solver.apply(board, move, false, run.layout.tubes().get(move.to()).capacity());
+        int[][] group = Boolean.FALSE.equals(run.group) ? null : Solver.apply(board, move, true, run.layout.tubes().get(move.to()).capacity());
+        boolean completesTube = (single != null && run.layout.rules().complete(single[move.to()], move.to()))
+                || (group != null && run.layout.rules().complete(group[move.to()], move.to()));
         long timeout = completesTube ? COMPLETION_TIMEOUT_MS : VERIFY_TIMEOUT_MS;
         tap(run, move.from(), () -> main.postDelayed(() -> tap(run, move.to(), () ->
                 main.postDelayed(() -> observe(run, solution, index, plannedGroup, single, group,
@@ -245,10 +245,10 @@ public final class BotService extends AccessibilityService {
                         : Math.min(360, run.moveDelayMs + 40);
             }
             // A single-ball reading may be an intermediate frame of a group transfer.
-            boolean needsRepeat = matches && (Solver.isComplete(actual[solution.get(index).to()], run.layout.capacity())
+            boolean needsRepeat = matches && (run.layout.rules().complete(actual[solution.get(index).to()], solution.get(index).to())
                     || (singleMatch && !groupMatch && group != null));
             if (matches && (!needsRepeat || Arrays.deepEquals(previous, actual))) {
-                if (Solver.isSolved(actual, run.layout.capacity())) {
+                if (run.layout.rules().solved(actual)) {
                     stop("Đã xếp xong màn này.");
                     return;
                 }
@@ -261,8 +261,8 @@ public final class BotService extends AccessibilityService {
                 int[][] observed = matches ? actual : null;
                 main.postDelayed(() -> observe(run, solution, index, plannedGroup, single, group, deadline, observed, false),
                         FRAME_DELAY_MS);
-            } else if (actual == null && (single == null || Solver.isSolved(single, run.layout.capacity()))
-                    && (group == null || Solver.isSolved(group, run.layout.capacity()))) {
+            } else if (actual == null && (single == null || run.layout.rules().solved(single))
+                    && (group == null || run.layout.rules().solved(group))) {
                 stop("Đã chạm nước cuối. Xem kết quả trong game.");
             } else {
                 reportAndStop(run, "MOVE_NOT_VERIFIED", "Bàn chơi không khớp sau lượt chạm.");

@@ -14,19 +14,29 @@ final class Solver {
     private long deadline = System.nanoTime() + 2_500_000_000L;
     private int depthLimit = 180;
     private final boolean group;
-    private final int capacity;
-    private final int colors;
+    private final Rules rules;
 
-    private Solver(boolean group, int capacity, int colors) {
+    private Solver(boolean group, Rules rules) {
         this.group = group;
-        this.capacity = capacity;
-        this.colors = colors;
+        this.rules = rules;
     }
 
-    static List<Move> solve(int[][] board, boolean group, int capacity) {
-        int balls = 0;
-        for (int[] tube : board) balls += tube.length;
-        Solver search = new Solver(group, capacity, balls / capacity);
+    record Rules(int[] capacities, int[] totals) {
+        boolean complete(int[] tube, int index) {
+            return tube.length > 0 && tube.length == capacities[index]
+                    && tube.length == totals[tube[0]] && topRun(tube) == tube.length;
+        }
+
+        boolean solved(int[][] board) {
+            for (int i = 0; i < board.length; i++) {
+                if (board[i].length != 0 && !complete(board[i], i)) return false;
+            }
+            return true;
+        }
+    }
+
+    static List<Move> solve(int[][] board, boolean group, Rules rules) {
+        Solver search = new Solver(group, rules);
         if (!search.visit(board, 0)) return null;
         List<Move> best = new ArrayList<>(search.path);
         int minimum = search.remainingMoves(board);
@@ -57,18 +67,7 @@ final class Solver {
         }
         // Each move merges at most two color runs. In single-ball mode every
         // ball above the bottom run must also move at least once.
-        return Math.max(runs - colors, group ? 0 : buriedBalls);
-    }
-
-    static boolean isSolved(int[][] board, int capacity) {
-        for (int[] tube : board) {
-            if (tube.length != 0 && !isComplete(tube, capacity)) return false;
-        }
-        return true;
-    }
-
-    static boolean isComplete(int[] tube, int capacity) {
-        return tube.length == capacity && topRun(tube) == capacity;
+        return Math.max(runs - rules.totals.length, group ? 0 : buriedBalls);
     }
 
     private static int topRun(int[] tube) {
@@ -88,7 +87,7 @@ final class Solver {
     }
 
     private boolean visit(int[][] board, int depth) {
-        if (isSolved(board, capacity)) return true;
+        if (rules.solved(board)) return true;
         if (depth >= depthLimit || visited.size() >= 220_000 || System.nanoTime() >= deadline
                 || Thread.currentThread().isInterrupted()) return false;
         if (depthLimit < 180 && depth + remainingMoves(board) > depthLimit) return false;
@@ -102,25 +101,31 @@ final class Solver {
     private boolean tryMoves(int[][] board, int depth, boolean emptyDestination) {
         for (int from = 0; from < board.length; from++) {
             int[] source = board[from];
-            if (source.length == 0 || isComplete(source, capacity)) continue;
+            if (source.length == 0 || rules.complete(source, from)) continue;
+            int triedEmptySizes = 0;
             for (int to = 0; to < board.length; to++) {
                 int[] destination = board[to];
-                if (to == from || destination.length == capacity || emptyDestination != (destination.length == 0)) continue;
-                if (emptyDestination && topRun(source) == source.length) continue;
+                if (to == from || destination.length == rules.capacities[to] || emptyDestination != (destination.length == 0)) continue;
+                if (emptyDestination && topRun(source) == source.length && rules.capacities[from] == rules.capacities[to]) continue;
                 if (!emptyDestination && destination[destination.length - 1] != source[source.length - 1]) continue;
+                if (emptyDestination) {
+                    int sizeBit = 1 << rules.capacities[to];
+                    if ((triedEmptySizes & sizeBit) != 0) continue;
+                    triedEmptySizes |= sizeBit;
+                }
                 Move move = new Move(from, to);
                 path.add(move);
-                if (visit(apply(board, move, group, capacity), depth + 1)) return true;
+                if (visit(apply(board, move, group, rules.capacities[to]), depth + 1)) return true;
                 path.remove(path.size() - 1);
-                if (emptyDestination) break;
             }
         }
         return false;
     }
 
-    private static String key(int[][] board) {
+    private String key(int[][] board) {
         int[] codes = new int[board.length];
         for (int i = 0; i < board.length; i++) {
+            codes[i] = rules.capacities[i];
             for (int color : board[i]) codes[i] = codes[i] * 32 + color + 1;
         }
         Arrays.sort(codes);

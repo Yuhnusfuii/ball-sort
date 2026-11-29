@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -13,6 +14,7 @@ import android.view.Gravity;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -50,6 +52,16 @@ public final class MainActivity extends Activity {
         settings.setText("Mở cài đặt Trợ năng");
         settings.setOnClickListener(view -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         content.addView(settings);
+
+        SharedPreferences preferences = BotSettings.preferences(this);
+        Switch overlay = new Switch(this);
+        overlay.setText("Hiện nút Chạy nổi");
+        overlay.setTextSize(16);
+        overlay.setMinHeight(Math.round(48 * getResources().getDisplayMetrics().density));
+        overlay.setChecked(preferences.getBoolean(BotSettings.SHOW_OVERLAY, true));
+        overlay.setOnCheckedChangeListener((view, checked) ->
+                preferences.edit().putBoolean(BotSettings.SHOW_OVERLAY, checked).apply());
+        content.addView(overlay);
 
         Button reports = new Button(this);
         reports.setText("Báo lỗi gần nhất");

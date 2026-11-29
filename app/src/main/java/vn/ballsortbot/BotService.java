@@ -2,6 +2,7 @@ package vn.ballsortbot;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Path;
@@ -30,14 +31,19 @@ import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 public final class BotService extends AccessibilityService {
-    private static final long FRAME_DELAY_MS = 420;
-    private static final long VERIFY_TIMEOUT_MS = 3800;
+    private static final long FRAME_DELAY_MS = 360;
+    private static final long VERIFY_TIMEOUT_MS = 4500;
+    private static final long COMPLETION_TIMEOUT_MS = 8000;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private WindowManager windows;
     private Button button;
     private Run active;
+    private SharedPreferences settings;
+    private final SharedPreferences.OnSharedPreferenceChangeListener settingsListener = (preferences, key) -> {
+        if (BotSettings.SHOW_OVERLAY.equals(key)) syncOverlay();
+    };
 
     private static final class Run {
         final String target;
@@ -59,8 +65,21 @@ public final class BotService extends AccessibilityService {
     private record Frame(BoardVision.Reading reading, int width, int height) {}
 
     @Override protected void onServiceConnected() {
-        if (button != null) return;
         windows = getSystemService(WindowManager.class);
+        if (settings == null) {
+            settings = BotSettings.preferences(this);
+            settings.registerOnSharedPreferenceChangeListener(settingsListener);
+        }
+        syncOverlay();
+    }
+
+    private void syncOverlay() {
+        if (!settings.getBoolean(BotSettings.SHOW_OVERLAY, true)) {
+            if (active != null) stop("Đã dừng bot.");
+            removeOverlay();
+            return;
+        }
+        if (button != null) return;
         button = new Button(this);
         button.setAllCaps(false);
         button.setTextSize(14);
@@ -80,6 +99,12 @@ public final class BotService extends AccessibilityService {
         params.x = dp(8);
         params.y = dp(43);
         windows.addView(button, params);
+    }
+
+    private void removeOverlay() {
+        if (button == null) return;
+        windows.removeView(button);
+        button = null;
     }
 
     private void updateButton() {
@@ -116,7 +141,7 @@ public final class BotService extends AccessibilityService {
         active = run;
         updateButton();
         long deadline = SystemClock.uptimeMillis() + VERIFY_TIMEOUT_MS;
-        main.postDelayed(() -> readStart(run, deadline, null), FRAME_DELAY_MS);
+        main.postDelayed(() -> readStart(run, deadline, null), 180);
     }
 
     private void readStart(Run run, long deadline, Frame previous) {
@@ -142,13 +167,13 @@ public final class BotService extends AccessibilityService {
             return;
         }
         worker.execute(() -> {
-            boolean plannedGroup = Boolean.TRUE.equals(run.group);
+            boolean plannedGroup = !Boolean.FALSE.equals(run.group);
             List<Solver.Move> solution;
             try {
                 solution = Solver.solve(board, plannedGroup);
                 if (solution == null && run.group == null) {
-                    plannedGroup = true;
-                    solution = Solver.solve(board, true);
+                    plannedGroup = false;
+                    solution = Solver.solve(board, false);
                 }
             } catch (RuntimeException error) {
                 main.post(() -> reportAndStop(run, "SOLVER_ERROR",
@@ -160,14 +185,20 @@ public final class BotService extends AccessibilityService {
             main.postDelayed(() -> {
                 if (active != run) return;
                 if (moves == null) reportAndStop(run, "NO_SOLUTION", "Chưa tìm được lời giải trong giới hạn tìm kiếm.");
-                else capture(run, run.layout, frame -> {
-                    if (!sameDisplay(run, frame) || !Arrays.deepEquals(board, frame.reading.board())) {
-                        reportAndStop(run, "BOARD_CHANGED", "Bàn chơi đã thay đổi trước khi chạm.");
-                    } else {
-                        play(run, board, moves, 0, group);
-                    }
-                });
+                else confirmPlan(run, board, moves, group, SystemClock.uptimeMillis() + VERIFY_TIMEOUT_MS);
             }, FRAME_DELAY_MS);
+        });
+    }
+
+    private void confirmPlan(Run run, int[][] board, List<Solver.Move> moves, boolean group, long deadline) {
+        capture(run, run.layout, frame -> {
+            if (frame == null && SystemClock.uptimeMillis() < deadline) {
+                main.postDelayed(() -> confirmPlan(run, board, moves, group, deadline), FRAME_DELAY_MS);
+            } else if (!sameDisplay(run, frame) || !Arrays.deepEquals(board, frame.reading.board())) {
+                reportAndStop(run, "BOARD_CHANGED", "Không xác nhận được bàn chơi trước khi chạm.");
+            } else {
+                play(run, board, moves, 0, group);
+            }
         });
     }
 
@@ -182,9 +213,12 @@ public final class BotService extends AccessibilityService {
         run.lastMove = move;
         int[][] single = Boolean.TRUE.equals(run.group) ? null : Solver.apply(board, move, false);
         int[][] group = Boolean.FALSE.equals(run.group) ? null : Solver.apply(board, move, true);
+        boolean completesTube = (single != null && Solver.isComplete(single[move.to()]))
+                || (group != null && Solver.isComplete(group[move.to()]));
+        long timeout = completesTube ? COMPLETION_TIMEOUT_MS : VERIFY_TIMEOUT_MS;
         tap(run, move.from(), () -> main.postDelayed(() -> tap(run, move.to(), () ->
                 main.postDelayed(() -> observe(run, solution, index, plannedGroup, single, group,
-                        SystemClock.uptimeMillis() + VERIFY_TIMEOUT_MS, null), 490)), 160));
+                        SystemClock.uptimeMillis() + timeout, null), completesTube ? 470 : 320)), 105));
     }
 
     private void observe(Run run, List<Solver.Move> solution, int index, boolean plannedGroup, int[][] single,
@@ -193,7 +227,11 @@ public final class BotService extends AccessibilityService {
             int[][] actual = sameDisplay(run, frame) ? frame.reading.board() : null;
             boolean singleMatch = actual != null && Arrays.deepEquals(actual, single);
             boolean groupMatch = actual != null && Arrays.deepEquals(actual, group);
-            if ((singleMatch || groupMatch) && Arrays.deepEquals(previous, actual)) {
+            boolean matches = singleMatch || groupMatch;
+            // A single-ball reading may be an intermediate frame of a group transfer.
+            boolean needsRepeat = matches && (Solver.isComplete(actual[solution.get(index).to()])
+                    || (singleMatch && !groupMatch && group != null));
+            if (matches && (!needsRepeat || Arrays.deepEquals(previous, actual))) {
                 if (Solver.isSolved(actual)) {
                     stop("Đã xếp xong màn này.");
                     return;
@@ -204,7 +242,7 @@ public final class BotService extends AccessibilityService {
                 return;
             }
             if (SystemClock.uptimeMillis() < deadline) {
-                int[][] observed = singleMatch || groupMatch ? actual : null;
+                int[][] observed = matches ? actual : null;
                 main.postDelayed(() -> observe(run, solution, index, plannedGroup, single, group, deadline, observed),
                         FRAME_DELAY_MS);
             } else if (actual == null && (single == null || Solver.isSolved(single))
@@ -239,7 +277,7 @@ public final class BotService extends AccessibilityService {
         path.moveTo(tube.tapX() * run.screenWidth / (float) BoardVision.WIDTH,
                 tube.tapY() * run.screenHeight / (float) run.layout.height());
         GestureDescription gesture = new GestureDescription.Builder()
-                .addStroke(new GestureDescription.StrokeDescription(path, 0, 50)).build();
+                .addStroke(new GestureDescription.StrokeDescription(path, 0, 40)).build();
         GestureResultCallback callback = new GestureResultCallback() {
             @Override public void onCompleted(GestureDescription description) {
                 if (active == run) next.run();
@@ -370,7 +408,8 @@ public final class BotService extends AccessibilityService {
         active = null;
         main.removeCallbacksAndMessages(null);
         worker.shutdownNow();
-        if (button != null) windows.removeView(button);
+        if (settings != null) settings.unregisterOnSharedPreferenceChangeListener(settingsListener);
+        removeOverlay();
         super.onDestroy();
     }
 }

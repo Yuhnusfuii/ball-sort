@@ -30,7 +30,7 @@ final class Solver {
         return true;
     }
 
-    private static boolean isComplete(int[] tube) {
+    static boolean isComplete(int[] tube) {
         return tube.length == 4 && topRun(tube) == 4;
     }
 

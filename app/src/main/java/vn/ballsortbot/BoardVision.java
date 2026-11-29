@@ -50,7 +50,7 @@ final class BoardVision {
         int[] counts = new int[24];
         for (int i = 0; i < tubes.size(); i++) {
             Tube tube = tubes.get(i);
-            if (!outline(tube) || hasLock(tube)) return null;
+            if (!body(tube) || hasLock(tube)) return null;
             List<Integer> balls = new ArrayList<>(4);
             boolean gap = false;
             for (int slot = 0; slot < 4; slot++) {
@@ -70,6 +70,8 @@ final class BoardVision {
                 if (++counts[index] > 4) return null;
             }
             board[i] = balls.stream().mapToInt(Integer::intValue).toArray();
+            // A stopper covers the center of the glass lip only after the tube is full.
+            if (!rim(tube) && !(Solver.isComplete(board[i]) && cork(tube))) return null;
         }
         if (palette.isEmpty()) return null;
         for (int i = 0; i < palette.size(); i++) {
@@ -86,8 +88,9 @@ final class BoardVision {
             int x = 0;
             while (x < WIDTH) {
                 int start = x++;
-                if (!gray(start, y)) continue;
-                while (x < WIDTH && gray(x, y)) x++;
+                boolean capped = !gray(start, y);
+                if (capped && !corkPixel(start, y)) continue;
+                while (x < WIDTH && (capped ? corkPixel(x, y) : gray(x, y))) x++;
                 int length = x - start;
                 if (length < 22 || length > 113) continue;
                 double center = (start + x - 1) / 2.0;
@@ -95,8 +98,10 @@ final class BoardVision {
                 int left = locateWall(center, length, sideY, -1);
                 int right = locateWall(center, length, sideY, 1);
                 if (left < 0 || right < 0) continue;
-                Tube tube = new Tube((left + right) / 2.0, y, (right - left) / 48.0);
-                if (outline(tube) && tubes.stream().noneMatch(existing ->
+                double scale = (right - left) / 48.0;
+                if (capped && (length < 53 * scale || length > 65 * scale)) continue;
+                Tube tube = new Tube((left + right) / 2.0, capped ? y + at(10 * scale) : y, scale);
+                if ((capped ? cork(tube) && body(tube) : outline(tube)) && tubes.stream().noneMatch(existing ->
                         Math.abs(existing.x - tube.x) < 20 * tube.scale
                         && Math.abs(existing.y - tube.y) < 16 * tube.scale)) {
                     tubes.add(tube);
@@ -125,13 +130,38 @@ final class BoardVision {
     }
 
     private boolean outline(Tube tube) {
+        return body(tube) && rim(tube);
+    }
+
+    private boolean rim(Tube tube) {
+        return edge(tube, 0, 1, 0, 4) && edge(tube, -15, 1, 0, 4) && edge(tube, 15, 1, 0, 4);
+    }
+
+    private boolean body(Tube tube) {
         int sidePairs = 0;
         for (int dy = 30; dy <= 180; dy += 15) {
             if (edge(tube, -24, dy, 2, 0) && edge(tube, 24, dy, 2, 0)) sidePairs++;
         }
-        return sidePairs >= 9 && edge(tube, 0, 1, 0, 4) && edge(tube, -15, 1, 0, 4)
-                && edge(tube, 15, 1, 0, 4) && edge(tube, 0, 205, 1, 11)
+        return sidePairs >= 9 && edge(tube, 0, 205, 1, 11)
                 && edge(tube, -17, 197, 3, 10) && edge(tube, 17, 197, 3, 10);
+    }
+
+    private boolean cork(Tube tube) {
+        for (int dy : new int[]{-4, 6, 13}) {
+            int y = at(tube.y + dy * tube.scale);
+            int matches = 0;
+            for (int dx = -18; dx <= 18; dx += 6) {
+                if (corkPixel(at(tube.x + dx * tube.scale), y)) matches++;
+            }
+            if (matches < 6) return false;
+        }
+        return true;
+    }
+
+    private boolean corkPixel(int x, int y) {
+        int rgb = rgb(x, y);
+        int red = (rgb >> 16) & 255, green = (rgb >> 8) & 255, blue = rgb & 255;
+        return red >= 150 && red - green >= 30 && red - green <= 100 && green - blue >= 28 && blue >= 42;
     }
 
     private boolean edge(Tube tube, int dx, int dy, int toleranceX, int toleranceY) {

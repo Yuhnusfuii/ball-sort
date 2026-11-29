@@ -13,21 +13,16 @@ public final class PreviewTest {
     private static final int[][] SAMPLE = {
         {0, 1, 2, 3}, {2, 2, 4, 3}, {1, 0, 4, 0}, {3, 1, 2, 3}, {4, 0, 4, 1}, {}, {}
     };
+    private static final int[][] WITH_CORK = {
+        {0, 1, 1}, {2, 2, 2, 2}, {1, 0, 4, 0}, {3, 1}, {4, 0, 4, 4}, {3, 3, 3}, {}
+    };
 
     public static void main(String[] args) throws Exception {
         BufferedImage input = ImageIO.read(new File(args[0]));
         int width = BoardVision.WIDTH;
         int height = Math.round(width * input.getHeight() / (float) input.getWidth());
         for (double scale : new double[]{1, 0.84, 0.7, 1.11}) {
-            BufferedImage copy = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
-            Graphics2D painter = copy.createGraphics();
-            painter.setColor(new Color(31, 31, 31));
-            painter.fillRect(0, 0, width, height);
-            painter.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-            int w = (int) Math.round(scale * width);
-            int h = (int) Math.round(scale * height);
-            painter.drawImage(input, (width - w) / 2, (height - h) / 2, w, h, null);
-            painter.dispose();
+            BufferedImage copy = scaled(input, height, scale);
             BoardVision vision = vision(copy);
             BoardVision.Reading reading = vision.read(null);
             require(reading != null, "Could not recognize screenshot at scale " + scale);
@@ -39,13 +34,43 @@ public final class PreviewTest {
             }
             if (scale == 1) {
                 testMovement(copy, reading);
-                painter = copy.createGraphics();
+                Graphics2D painter = copy.createGraphics();
                 painter.setColor(Color.BLACK);
                 painter.fillRect(0, 230, width, height - 230);
                 painter.dispose();
                 require(vision(copy).read(reading.layout()) == null, "Reject obscured board");
             }
         }
+        if (args.length > 1) {
+            BufferedImage cappedInput = ImageIO.read(new File(args[1]));
+            for (double scale : new double[]{1, 0.84, 0.7, 1.11}) {
+                BoardVision.Layout layout = vision(scaled(input, height, scale)).read(null).layout();
+                BoardVision capped = vision(scaled(cappedInput, height, scale));
+                BoardVision.Reading continued = capped.read(layout);
+                require(continued != null && Arrays.deepEquals(WITH_CORK, continued.board()),
+                        "Read capped tube with existing layout at scale " + scale);
+                BoardVision.Reading resumed = capped.read(null);
+                require(resumed != null && resumed.layout().locked().size() == 1
+                        && resumed.board().length == 7 && Solver.isComplete(resumed.board()[1]),
+                        "Resume a board with a capped tube at scale " + scale);
+                solve(continued.board(), false);
+                solve(resumed.board(), true);
+            }
+        }
+    }
+
+    private static BufferedImage scaled(BufferedImage input, int height, double scale) {
+        int width = BoardVision.WIDTH;
+        BufferedImage copy = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+        Graphics2D painter = copy.createGraphics();
+        painter.setColor(new Color(31, 31, 31));
+        painter.fillRect(0, 0, width, height);
+        painter.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        int w = (int) Math.round(scale * width);
+        int h = (int) Math.round(scale * height);
+        painter.drawImage(input, (width - w) / 2, (height - h) / 2, w, h, null);
+        painter.dispose();
+        return copy;
     }
 
     private static BoardVision vision(BufferedImage image) {

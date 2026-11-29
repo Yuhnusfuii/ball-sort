@@ -11,19 +11,53 @@ final class Solver {
 
     private final Map<String, Integer> visited = new HashMap<>();
     private final List<Move> path = new ArrayList<>();
-    private final long deadline = System.nanoTime() + 2_500_000_000L;
+    private long deadline = System.nanoTime() + 2_500_000_000L;
+    private int depthLimit = 180;
     private final boolean group;
-
     private final int capacity;
+    private final int colors;
 
-    private Solver(boolean group, int capacity) {
+    private Solver(boolean group, int capacity, int colors) {
         this.group = group;
         this.capacity = capacity;
+        this.colors = colors;
     }
 
     static List<Move> solve(int[][] board, boolean group, int capacity) {
-        Solver search = new Solver(group, capacity);
-        return search.visit(board, 0) ? search.path : null;
+        int balls = 0;
+        for (int[] tube : board) balls += tube.length;
+        Solver search = new Solver(group, capacity, balls / capacity);
+        if (!search.visit(board, 0)) return null;
+        List<Move> best = new ArrayList<>(search.path);
+        int minimum = search.remainingMoves(board);
+        search.deadline = Math.min(search.deadline, System.nanoTime() + 90_000_000L);
+        while (best.size() > minimum && System.nanoTime() < search.deadline) {
+            search.depthLimit = best.size() - 1;
+            search.path.clear();
+            search.visited.clear();
+            if (!search.visit(board, 0)) break;
+            best = new ArrayList<>(search.path);
+        }
+        return best;
+    }
+
+    private int remainingMoves(int[][] board) {
+        int runs = 0, buriedBalls = 0;
+        for (int[] tube : board) {
+            if (tube.length == 0) continue;
+            runs++;
+            boolean mixed = false;
+            for (int i = 1; i < tube.length; i++) {
+                if (tube[i] != tube[i - 1]) {
+                    runs++;
+                    mixed = true;
+                }
+                if (mixed) buriedBalls++;
+            }
+        }
+        // Each move merges at most two color runs. In single-ball mode every
+        // ball above the bottom run must also move at least once.
+        return Math.max(runs - colors, group ? 0 : buriedBalls);
     }
 
     static boolean isSolved(int[][] board, int capacity) {
@@ -55,8 +89,9 @@ final class Solver {
 
     private boolean visit(int[][] board, int depth) {
         if (isSolved(board, capacity)) return true;
-        if (depth == 180 || visited.size() >= 220_000 || System.nanoTime() >= deadline
+        if (depth >= depthLimit || visited.size() >= 220_000 || System.nanoTime() >= deadline
                 || Thread.currentThread().isInterrupted()) return false;
+        if (depthLimit < 180 && depth + remainingMoves(board) > depthLimit) return false;
         String key = key(board);
         Integer previous = visited.get(key);
         if (previous != null && previous <= depth) return false;

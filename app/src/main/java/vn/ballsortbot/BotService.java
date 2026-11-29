@@ -53,6 +53,7 @@ public final class BotService extends AccessibilityService {
         Boolean group;
         final long started = SystemClock.uptimeMillis();
         int moves;
+        int moveDelayMs = 245;
         Solver.Move lastMove;
         String lastCapture = "Chưa đọc màn hình.";
         int[][] lastReadBoard;
@@ -162,6 +163,7 @@ public final class BotService extends AccessibilityService {
     }
 
     private void plan(Run run, int[][] board) {
+        long confirmedAt = SystemClock.uptimeMillis();
         if (Solver.isSolved(board, run.layout.capacity())) {
             stop("Đã xếp xong màn này.");
             return;
@@ -182,11 +184,20 @@ public final class BotService extends AccessibilityService {
             }
             List<Solver.Move> moves = solution;
             boolean group = plannedGroup;
-            main.postDelayed(() -> {
+            main.post(() -> {
                 if (active != run) return;
-                if (moves == null) reportAndStop(run, "NO_SOLUTION", "Chưa tìm được lời giải trong giới hạn tìm kiếm.");
-                else confirmPlan(run, board, moves, group, SystemClock.uptimeMillis() + VERIFY_TIMEOUT_MS);
-            }, FRAME_DELAY_MS);
+                if (moves == null) {
+                    reportAndStop(run, "NO_SOLUTION", "Chưa tìm được lời giải trong giới hạn tìm kiếm.");
+                    return;
+                }
+                long frameAge = SystemClock.uptimeMillis() - confirmedAt;
+                if (frameAge <= 150) {
+                    play(run, board, moves, 0, group);
+                } else {
+                    main.postDelayed(() -> confirmPlan(run, board, moves, group,
+                            SystemClock.uptimeMillis() + VERIFY_TIMEOUT_MS), Math.max(0, FRAME_DELAY_MS - frameAge));
+                }
+            });
         });
     }
 
@@ -218,16 +229,21 @@ public final class BotService extends AccessibilityService {
         long timeout = completesTube ? COMPLETION_TIMEOUT_MS : VERIFY_TIMEOUT_MS;
         tap(run, move.from(), () -> main.postDelayed(() -> tap(run, move.to(), () ->
                 main.postDelayed(() -> observe(run, solution, index, plannedGroup, single, group,
-                        SystemClock.uptimeMillis() + timeout, null), completesTube ? 470 : 320)), 105));
+                        SystemClock.uptimeMillis() + timeout, null, !completesTube),
+                        completesTube ? 470 : run.moveDelayMs)), 75));
     }
 
     private void observe(Run run, List<Solver.Move> solution, int index, boolean plannedGroup, int[][] single,
-                         int[][] group, long deadline, int[][] previous) {
+                         int[][] group, long deadline, int[][] previous, boolean tuneDelay) {
         capture(run, run.layout, frame -> {
             int[][] actual = sameDisplay(run, frame) ? frame.reading.board() : null;
             boolean singleMatch = actual != null && Arrays.deepEquals(actual, single);
             boolean groupMatch = actual != null && Arrays.deepEquals(actual, group);
             boolean matches = singleMatch || groupMatch;
+            if (tuneDelay) {
+                run.moveDelayMs = matches ? Math.max(210, run.moveDelayMs - 10)
+                        : Math.min(360, run.moveDelayMs + 40);
+            }
             // A single-ball reading may be an intermediate frame of a group transfer.
             boolean needsRepeat = matches && (Solver.isComplete(actual[solution.get(index).to()], run.layout.capacity())
                     || (singleMatch && !groupMatch && group != null));
@@ -243,7 +259,7 @@ public final class BotService extends AccessibilityService {
             }
             if (SystemClock.uptimeMillis() < deadline) {
                 int[][] observed = matches ? actual : null;
-                main.postDelayed(() -> observe(run, solution, index, plannedGroup, single, group, deadline, observed),
+                main.postDelayed(() -> observe(run, solution, index, plannedGroup, single, group, deadline, observed, false),
                         FRAME_DELAY_MS);
             } else if (actual == null && (single == null || Solver.isSolved(single, run.layout.capacity()))
                     && (group == null || Solver.isSolved(group, run.layout.capacity()))) {

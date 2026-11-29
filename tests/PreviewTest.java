@@ -57,6 +57,12 @@ public final class PreviewTest {
                 solve(resumed.board(), true, resumed.layout().rules());
             }
         }
+        if (args.length > 6) {
+            BufferedImage deep = ImageIO.read(new File(args[6]));
+            deepHidden(deep, height);
+            denseRows(deep, height, 4);
+            denseRows(deep, height, 5);
+        }
         if (args.length > 5) {
             tallAndHidden(ImageIO.read(new File(args[4])), ImageIO.read(new File(args[5])), height);
         }
@@ -75,6 +81,106 @@ public final class PreviewTest {
                 solve(reading.board(), true, reading.layout().rules());
             }
         }
+    }
+
+    private static void deepHidden(BufferedImage input, int height) {
+        for (double scale : new double[]{1, 0.84, 0.7}) {
+            BoardVision frame = vision(scaled(input, height, scale));
+            BoardVision.Reading reading = frame.read(null);
+            require(reading != null, "Read Adventure 2-2-1 at scale " + scale);
+            int[][] expected = {{-1,-1,-1,0},{-1,-1,-1,1},{-1,-1,-1,2},{-1,-1,-1,0},
+                    {-1,-1,-1,3},{-1,-1,-1,4},{-1,-1,-1,5},{},{}};
+            require(Arrays.deepEquals(expected, reading.board()), "Read all layers " + Arrays.deepToString(reading.board()));
+            require(reading.layout().locked().size() == 1, "Exclude locked tube");
+            require(Solver.solve(expected, true, reading.layout().rules()) != null, "Find first reveal");
+            if (scale == 1) {
+                for (boolean group : new boolean[]{false,true}) {
+                    for (boolean revealRun : new boolean[]{false,true}) {
+                        playLayers(expected, reading.layout().rules().capacities(), group, revealRun);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void playLayers(int[][] initial, int[] capacities, boolean group, boolean revealRun) {
+        // One feasible assignment of the 21 colors that cannot be seen in the photo.
+        int[][] underneath = {{6,0,0},{1,1,1},{2,2,2},{6,6,6},{3,3,3},{4,4,4},{5,5,5}};
+        int[][] board = initial;
+        for (int decision = 0; decision < 35; decision++) {
+            int hidden = 0;
+            int[] totals = new int[7];
+            boolean[] sealed = new boolean[board.length];
+            for (int i = 0; i < board.length; i++) {
+                int[] tube = board[i];
+                for (int ball : tube) {
+                    if (ball == Solver.UNKNOWN) hidden++;
+                    else totals[ball]++;
+                }
+                sealed[i] = tube.length == capacities[i] && tube[0] >= 0
+                        && Arrays.stream(tube).allMatch(ball -> ball == tube[0]);
+            }
+            Solver.Rules rules = new Solver.Rules(capacities, totals, hidden, sealed);
+            if (rules.solved(board)) return;
+            List<Solver.Move> plan = Solver.solve(board, group, rules);
+            require(plan != null, "Plan through multiple hidden layers");
+            for (Solver.Move move : plan) {
+                int from = move.from(), to = move.to();
+                require(!sealed[from] && board[from].length > 0 && board[to].length < capacities[to]
+                        && (board[to].length == 0 || board[from][board[from].length-1] == board[to][board[to].length-1]),
+                        "Legal layered move");
+                int[][] next = Solver.apply(board, move, group, capacities[to]);
+                board = next;
+                if (Solver.exposesUnknown(next, from)) {
+                    board = next.clone();
+                    board[from] = next[from].clone();
+                    int j = board[from].length - 1;
+                    int revealed = underneath[from][j];
+                    board[from][j] = revealed;
+                    while (revealRun && j > 0 && board[from][j-1] == Solver.UNKNOWN && underneath[from][j-1] == revealed)
+                        board[from][--j] = revealed;
+                    require(Solver.matchesMove(next, board, from), "Verify consecutive revealed slots");
+                    break;
+                }
+            }
+        }
+        throw new AssertionError("Did not finish multi-layer simulation");
+    }
+
+    private static void denseRows(BufferedImage input, int height, int rows) {
+        BufferedImage img = new BufferedImage(BoardVision.WIDTH, height, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = img.createGraphics();
+        g.setColor(new Color(31, 31, 31));
+        g.fillRect(0, 0, img.getWidth(), height);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        int columns = 7, count = rows * columns;
+        // Compose a dense board using full-resolution glass and ball crops from the device.
+        for (int i = 0; i < count; i++) {
+            int type = i >= count - 3 ? 7 + i - (count - 3) : i % 7;
+            int sx = 148 + (type % 5) * 156, sy = type < 5 ? 589 : 1082;
+            int x = 17 + i % columns * 61, y = 137 + i / columns * 145;
+            g.drawImage(input, x, y, x + 44, y + 126, sx - 74, sy - 2, sx + 74, sy + 418, null);
+            if (type < 7) {
+                for (int slot = 0; slot < 4; slot++) {
+                    int color = type;
+                    if (slot < 2) color = ((i + 1) % (count - 3)) % 7;
+                    int bx = 148 + color % 5 * 156, by = (color < 5 ? 589 : 1082) + 84;
+                    int cy = y + 26 + slot * 28;
+                    g.drawImage(input, x + 10, cy - 12, x + 34, cy + 12,
+                            bx - 40, by - 40, bx + 40, by + 40, null);
+                }
+            }
+        }
+        g.dispose();
+        BoardVision frame = vision(img);
+        BoardVision.Reading r = frame.read(null);
+        require(r != null && r.board().length == count-1 && r.layout().locked().size() == 1,
+                "Read " + rows + " rows including the locked tube");
+        require(r.layout().rules().hidden() == 0 && Arrays.stream(r.layout().rules().totals()).sum() == 4*(count-3),
+                "Count every ball on the dense board");
+        require(Arrays.deepEquals(r.board(), frame.read(r.layout()).board()), "Verify dense board");
+        solve(r.board(), true, r.layout().rules());
+        solve(r.board(), false, r.layout().rules());
     }
 
     private static void adventure(BufferedImage input, int height) {

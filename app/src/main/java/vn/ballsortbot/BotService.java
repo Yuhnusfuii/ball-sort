@@ -215,7 +215,9 @@ public final class BotService extends AccessibilityService {
 
     private void play(Run run, int[][] board, List<Solver.Move> solution, int index, boolean plannedGroup) {
         if (active != run) return;
-        if (run.moves >= 220 || SystemClock.uptimeMillis() - run.started > 360_000) {
+        int balls = Arrays.stream(run.layout.rules().totals()).sum() + run.layout.rules().hidden();
+        int moveLimit = Math.max(220, 8 * balls);
+        if (run.moves >= moveLimit || SystemClock.uptimeMillis() - run.started > Math.max(360_000L, 1800L * moveLimit)) {
             reportAndStop(run, "RUN_LIMIT", "Đã đạt giới hạn thời gian hoặc số lượt chạm.");
             return;
         }

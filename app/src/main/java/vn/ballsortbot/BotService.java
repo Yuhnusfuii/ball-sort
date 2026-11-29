@@ -237,23 +237,29 @@ public final class BotService extends AccessibilityService {
                          int[][] group, long deadline, int[][] previous, boolean tuneDelay) {
         capture(run, run.layout, frame -> {
             int[][] actual = sameDisplay(run, frame) ? frame.reading.board() : null;
-            boolean singleMatch = actual != null && Arrays.deepEquals(actual, single);
-            boolean groupMatch = actual != null && Arrays.deepEquals(actual, group);
+            int from = solution.get(index).from();
+            boolean singleMatch = Solver.matchesMove(single, actual, from);
+            boolean groupMatch = Solver.matchesMove(group, actual, from);
+            boolean revealed = (singleMatch && Solver.exposesUnknown(single, from))
+                    || (groupMatch && Solver.exposesUnknown(group, from));
             boolean matches = singleMatch || groupMatch;
             if (tuneDelay) {
                 run.moveDelayMs = matches ? Math.max(210, run.moveDelayMs - 10)
                         : Math.min(360, run.moveDelayMs + 40);
             }
             // A single-ball reading may be an intermediate frame of a group transfer.
-            boolean needsRepeat = matches && (run.layout.rules().complete(actual[solution.get(index).to()], solution.get(index).to())
+            boolean needsRepeat = matches && (revealed || run.layout.rules().complete(actual[solution.get(index).to()], solution.get(index).to())
                     || (singleMatch && !groupMatch && group != null));
             if (matches && (!needsRepeat || Arrays.deepEquals(previous, actual))) {
+                boolean newSeal = run.layout.rules().hidden() > 0 && !Arrays.equals(run.layout.rules().sealed(),
+                        frame.reading.layout().rules().sealed());
+                run.layout = frame.reading.layout();
                 if (run.layout.rules().solved(actual)) {
                     stop("Đã xếp xong màn này.");
                     return;
                 }
                 if (singleMatch != groupMatch) run.group = groupMatch;
-                if (!(plannedGroup ? groupMatch : singleMatch) || index + 1 == solution.size()) plan(run, actual);
+                if (revealed || newSeal || !(plannedGroup ? groupMatch : singleMatch) || index + 1 == solution.size()) plan(run, actual);
                 else play(run, actual, solution, index + 1, plannedGroup);
                 return;
             }

@@ -33,7 +33,7 @@ final class BoardVision {
         if (height < WIDTH || (known != null && known.height != height)) return null;
         List<Tube> tubes = new ArrayList<>();
         List<Tube> locked = new ArrayList<>();
-        List<ColorSample> palette = known == null ? new ArrayList<>() : known.palette;
+        List<ColorSample> palette = known == null ? new ArrayList<>() : new ArrayList<>(known.palette);
         if (known == null) {
             List<Tube> found = findTubes();
             if (found.size() < 3 || found.size() > 24) return null;
@@ -50,6 +50,8 @@ final class BoardVision {
 
         int[][] board = new int[tubes.size()][];
         int[] counts = new int[24];
+        int hidden = 0;
+        boolean[] sealed = new boolean[tubes.size()];
         for (int i = 0; i < tubes.size(); i++) {
             Tube tube = tubes.get(i);
             int capacity = tube.capacity;
@@ -59,38 +61,55 @@ final class BoardVision {
             for (int slot = 0; slot < capacity; slot++) {
                 ColorSample color = ball(tube, slot);
                 if (color == null) {
+                    if (questionBall(tube, slot)) {
+                        if (gap) return null;
+                        balls.add(Solver.UNKNOWN);
+                        hidden++;
+                        continue;
+                    }
                     gap = true;
                     continue;
                 }
                 if (gap) return null;
                 int index = closest(color, palette);
                 if (index < 0) {
-                    if (known != null || palette.size() == counts.length) return null;
+                    if ((known != null && known.rules.hidden() == 0) || palette.size() == counts.length) return null;
                     index = palette.size();
                     palette.add(color);
                 }
                 balls.add(index);
-                if (++counts[index] > 5) return null;
+                counts[index]++;
             }
             board[i] = balls.stream().mapToInt(Integer::intValue).toArray();
             // A stopper covers the center of the glass lip only after the tube is full.
-            if (!rim(tube) && !(balls.size() == capacity && balls.stream().distinct().count() == 1 && cork(tube))) return null;
+            if (!balls.isEmpty() && balls.get(balls.size() - 1) == Solver.UNKNOWN) return null;
+            sealed[i] = balls.size() == capacity && balls.stream().distinct().count() == 1 && cork(tube);
+            if (!rim(tube) && !sealed[i]) return null;
         }
         if (palette.isEmpty()) return null;
         int[] totals = Arrays.copyOf(counts, palette.size());
-        Layout layout = known;
-        if (layout == null) {
-            int[] capacities = tubes.stream().mapToInt(Tube::capacity).toArray();
-            int[] available = new int[6];
-            for (int capacity : capacities) available[capacity]++;
-            for (int total : totals) {
-                if (--available[total] < 0) return null;
+        int[] capacities = known == null ? tubes.stream().mapToInt(Tube::capacity).toArray() : known.rules.capacities();
+        if (known != null) {
+            Solver.Rules before = known.rules;
+            if (hidden > before.hidden() || Arrays.stream(totals).sum() + hidden
+                    != Arrays.stream(before.totals()).sum() + before.hidden()) return null;
+            for (int i = 0; i < before.totals().length; i++) {
+                if (totals[i] < before.totals()[i]) return null;
             }
-            layout = new Layout(List.copyOf(tubes), List.copyOf(locked), List.copyOf(palette),
-                    height, new Solver.Rules(capacities, totals));
-        } else if (!Arrays.equals(totals, layout.rules.totals())) {
-            return null;
         }
+        // Each visible color must still fit in a distinct final tube. Hidden balls
+        // may increase its total, or reveal a color not in the palette yet.
+        int[] sizes = capacities.clone(), needs = totals.clone();
+        Arrays.sort(sizes);
+        Arrays.sort(needs);
+        int j = 0;
+        for (int need : needs) {
+            while (j < sizes.length && (hidden == 0 ? sizes[j] != need : sizes[j] < need)) j++;
+            if (j == sizes.length) return null;
+            j++;
+        }
+        Layout layout = new Layout(List.copyOf(tubes), List.copyOf(locked), List.copyOf(palette),
+                height, new Solver.Rules(capacities, totals, hidden, sealed));
         return new Reading(layout, board);
     }
 
@@ -136,9 +155,21 @@ final class BoardVision {
         if (left < 0 || right < 0) return null;
         double scale = (right - left) / 48.0;
         if (capped && (length < 53 * scale || length > 65 * scale)) return null;
-        for (int capacity = 5; capacity >= 1; capacity--) {
+        int maxCapacity = (int) ((height - y) / (46 * scale)) + 1;
+        // Stop at the first gap in both glass walls, before a tube in the next row.
+        int gap = 0;
+        Tube probe = new Tube((left + right) / 2.0, capped ? y + at(10 * scale) : y, scale, 1);
+        for (int dy = 30; dy < 46 * maxCapacity; dy += 4) {
+            if (edge(probe, -24, dy, 3, 0) || edge(probe, 24, dy, 3, 0)) gap = 0;
+            else if (++gap >= 4) {
+                maxCapacity = Math.min(maxCapacity, 1 + dy / 46);
+                break;
+            }
+        }
+        for (int capacity = maxCapacity; capacity >= 1; capacity--) {
             Tube tube = new Tube((left + right) / 2.0, capped ? y + at(10 * scale) : y, scale, capacity);
-            if (capped ? cork(tube) && body(tube) : outline(tube)) return tube;
+            if (edge(tube, 0, 21 + 46 * capacity, 1, 11)
+                    && (capped ? cork(tube) && body(tube) : outline(tube))) return tube;
         }
         return null;
     }
@@ -218,6 +249,21 @@ final class BoardVision {
             }
         }
         return white > total * 0.25;
+    }
+
+    private boolean questionBall(Tube tube, int slot) {
+        int center = 43 + 46 * (tube.capacity - 1 - slot);
+        int neutral = 0, white = 0, samples = 0;
+        for (int dy = -12; dy <= 12; dy += 2) {
+            for (int dx = -12; dx <= 12; dx += 2) {
+                int pixel = rgb(at(tube.x + dx * tube.scale), at(tube.y + (center + dy) * tube.scale));
+                samples++;
+                if (max(pixel) - min(pixel) > 22) continue;
+                if (min(pixel) >= 70 && max(pixel) < 205) neutral++;
+                if (min(pixel) >= 205 && Math.abs(dx) <= 9) white++;
+            }
+        }
+        return neutral > samples * 0.60 && white >= 4;
     }
 
     private ColorSample ball(Tube tube, int slot) {

@@ -57,6 +57,9 @@ public final class PreviewTest {
                 solve(resumed.board(), true, resumed.layout().rules());
             }
         }
+        if (args.length > 5) {
+            tallAndHidden(ImageIO.read(new File(args[4])), ImageIO.read(new File(args[5])), height);
+        }
         if (args.length > 3) adventure(ImageIO.read(new File(args[3])), height);
         if (args.length > 2) {
             BufferedImage five = ImageIO.read(new File(args[2]));
@@ -88,6 +91,93 @@ public final class PreviewTest {
             require(Arrays.deepEquals(expected, frame.read(reading.layout()).board()), "Verify Adventure frame");
             solve(expected, true, rules);
             solve(expected, false, rules);
+        }
+    }
+
+    private static void tallAndHidden(BufferedImage tall, BufferedImage hidden, int height) {
+        for (double scale : new double[]{1, 0.84, 0.7}) {
+            BoardVision frame = vision(scaled(tall, height, scale));
+            BoardVision.Reading reading = frame.read(null);
+            require(reading != null, "Read tall tubes at " + scale);
+            int[][] expected = {{0,0,0,0,0,0},{1,1,1,1,1,1,1,1},{0,2},{0,2},{3,3,3,3,3,3,3,3},{2,2,2,2,2,2}};
+            require(Arrays.deepEquals(expected, reading.board()), "All eight slots " + Arrays.deepToString(reading.board()));
+            require(reading.layout().locked().size() == 1, "Tall locked tube");
+            solve(expected, true, reading.layout().rules());
+            solve(expected, false, reading.layout().rules());
+
+            frame = vision(scaled(hidden, height, scale));
+            reading = frame.read(null);
+            require(reading != null, "Read hidden board at " + scale);
+            int[][] mystery = {{-1,0},{-1,1},{-1,2},{-1,3},{-1,4},{}};
+            require(Arrays.deepEquals(mystery, reading.board()), "Hidden colors " + Arrays.deepToString(reading.board()));
+            require(Arrays.deepEquals(mystery, frame.read(reading.layout()).board()), "Verify hidden frame");
+            if (scale == 1) {
+                permutations(mystery, new int[]{0,1,2,3,4}, 0, reading.layout().rules().capacities());
+                BufferedImage original = scaled(hidden, height, scale);
+                BufferedImage revealed = scaled(hidden, height, scale);
+                Graphics2D g = revealed.createGraphics();
+                // Transfer the red top to the one-slot buffer and uncover purple below it.
+                g.drawImage(original, 344, 529, 379, 564, 15, 489, 50, 524, null);
+                g.drawImage(original, 15, 529, 50, 564, 81, 489, 116, 524, null);
+                g.setColor(new Color(31, 31, 31));
+                g.fillRect(15, 489, 35, 35);
+                g.dispose();
+                BoardVision.Reading next = vision(revealed).read(reading.layout());
+                int[][] expectedMove = Solver.apply(mystery, new Solver.Move(0, 5), true, 1);
+                require(next != null && next.layout().rules().hidden() == 4
+                        && next.board()[0][0] == 1 && Solver.matchesMove(expectedMove, next.board(), 0),
+                        "Read the newly exposed color and verify the transfer");
+            }
+        }
+    }
+
+    private static void permutations(int[][] start, int[] colors, int index, int[] capacities) {
+        if (index < colors.length) {
+            for (int j = index; j < colors.length; j++) {
+                int tmp = colors[index]; colors[index] = colors[j]; colors[j] = tmp;
+                permutations(start, colors, index + 1, capacities);
+                colors[j] = colors[index]; colors[index] = tmp;
+            }
+            return;
+        }
+        for (boolean group : new boolean[]{true,false}) {
+            int[][] board = start;
+            boolean finished = false;
+            for (int reveal = 0; reveal <= 5; reveal++) {
+                int[] counts = new int[5];
+                int remaining = 0;
+                boolean[] sealed = new boolean[board.length];
+                for (int i = 0; i < board.length; i++) {
+                    for (int color : board[i]) {
+                        if (color < 0) remaining++;
+                        else counts[color]++;
+                    }
+                    sealed[i] = board[i].length == 2 && board[i][0] >= 0 && board[i][0] == board[i][1];
+                }
+                Solver.Rules rules = new Solver.Rules(capacities, counts, remaining, sealed);
+                if (remaining == 0 && rules.solved(board)) {
+                    finished = true;
+                    break;
+                }
+                List<Solver.Move> path = Solver.solve(board, group, rules);
+                require(path != null, "Reveal plan " + Arrays.toString(colors));
+                for (Solver.Move move : path) {
+                    int from = move.from(), to = move.to();
+                    require(board[from].length > 0 && board[from][board[from].length-1] >= 0
+                            && board[to].length < capacities[to] && (board[to].length == 0
+                            || board[to][board[to].length-1] == board[from][board[from].length-1]), "Legal reveal move");
+                    board = Solver.apply(board, move, group, capacities[to]);
+                    if (Solver.exposesUnknown(board, from)) {
+                        int[][] actual = board.clone();
+                        actual[from] = board[from].clone();
+                        actual[from][0] = colors[from];
+                        require(Solver.matchesMove(board, actual, from), "Accept observed reveal");
+                        board = actual;
+                    }
+                }
+                if (remaining == 0) finished = rules.solved(board);
+            }
+            require(finished, "Finish after last reveal");
         }
     }
 

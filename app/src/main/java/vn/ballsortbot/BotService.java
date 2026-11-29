@@ -1,0 +1,376 @@
+package vn.ballsortbot;
+
+import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.HardwareBuffer;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Button;
+import android.widget.Toast;
+
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+
+public final class BotService extends AccessibilityService {
+    private static final long FRAME_DELAY_MS = 420;
+    private static final long VERIFY_TIMEOUT_MS = 3800;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private WindowManager windows;
+    private Button button;
+    private Run active;
+
+    private static final class Run {
+        final String target;
+        BoardVision.Layout layout;
+        int screenWidth;
+        int screenHeight;
+        Boolean group;
+        final long started = SystemClock.uptimeMillis();
+        int moves;
+        Solver.Move lastMove;
+        String lastCapture = "Chưa đọc màn hình.";
+        int[][] lastReadBoard;
+
+        Run(String target) {
+            this.target = target;
+        }
+    }
+
+    private record Frame(BoardVision.Reading reading, int width, int height) {}
+
+    @Override protected void onServiceConnected() {
+        if (button != null) return;
+        windows = getSystemService(WindowManager.class);
+        button = new Button(this);
+        button.setAllCaps(false);
+        button.setTextSize(14);
+        button.setTextColor(Color.WHITE);
+        button.setElevation(dp(5));
+        button.setOnClickListener(view -> {
+            if (active == null) start();
+            else stop("Đã dừng bot.");
+        });
+        updateButton();
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(dp(76), dp(43),
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        params.gravity = Gravity.TOP | Gravity.END;
+        params.x = dp(8);
+        params.y = dp(43);
+        windows.addView(button, params);
+    }
+
+    private void updateButton() {
+        if (button == null) return;
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(active == null ? 0xff176c64 : 0xffa22e38);
+        background.setCornerRadius(dp(18));
+        button.setBackground(background);
+        button.setText(active == null ? "Chạy" : "Dừng");
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private String foreground() {
+        if (!getSystemService(PowerManager.class).isInteractive()) return null;
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        return root == null || root.getPackageName() == null ? null : root.getPackageName().toString();
+    }
+
+    private void start() {
+        String target = foreground();
+        if (target == null) {
+            active = new Run(null);
+            reportAndStop(active, "WINDOW_UNAVAILABLE", "Android chưa nhận diện được cửa sổ game.");
+            return;
+        }
+        if (target.equals(getPackageName()) || target.equals("com.android.settings")) {
+            show("Hãy mở màn Classic trong game trước.");
+            return;
+        }
+        Run run = new Run(target);
+        active = run;
+        updateButton();
+        long deadline = SystemClock.uptimeMillis() + VERIFY_TIMEOUT_MS;
+        main.postDelayed(() -> readStart(run, deadline, null), FRAME_DELAY_MS);
+    }
+
+    private void readStart(Run run, long deadline, Frame previous) {
+        capture(run, previous == null ? null : previous.reading.layout(), frame -> {
+            if (frame != null && previous != null && frame.width == previous.width
+                    && frame.height == previous.height
+                    && Arrays.deepEquals(frame.reading.board(), previous.reading.board())) {
+                run.layout = frame.reading.layout();
+                run.screenWidth = frame.width;
+                run.screenHeight = frame.height;
+                plan(run, frame.reading.board());
+            } else if (SystemClock.uptimeMillis() < deadline) {
+                main.postDelayed(() -> readStart(run, deadline, frame), FRAME_DELAY_MS);
+            } else {
+                reportAndStop(run, "BOARD_NOT_RECOGNIZED", "Chưa nhận ra bàn chơi Classic ổn định.");
+            }
+        });
+    }
+
+    private void plan(Run run, int[][] board) {
+        if (Solver.isSolved(board)) {
+            stop("Đã xếp xong màn này.");
+            return;
+        }
+        worker.execute(() -> {
+            boolean plannedGroup = Boolean.TRUE.equals(run.group);
+            List<Solver.Move> solution;
+            try {
+                solution = Solver.solve(board, plannedGroup);
+                if (solution == null && run.group == null) {
+                    plannedGroup = true;
+                    solution = Solver.solve(board, true);
+                }
+            } catch (RuntimeException error) {
+                main.post(() -> reportAndStop(run, "SOLVER_ERROR",
+                        "Bộ giải gặp lỗi (" + error.getClass().getSimpleName() + ")."));
+                return;
+            }
+            List<Solver.Move> moves = solution;
+            boolean group = plannedGroup;
+            main.postDelayed(() -> {
+                if (active != run) return;
+                if (moves == null) reportAndStop(run, "NO_SOLUTION", "Chưa tìm được lời giải trong giới hạn tìm kiếm.");
+                else capture(run, run.layout, frame -> {
+                    if (!sameDisplay(run, frame) || !Arrays.deepEquals(board, frame.reading.board())) {
+                        reportAndStop(run, "BOARD_CHANGED", "Bàn chơi đã thay đổi trước khi chạm.");
+                    } else {
+                        play(run, board, moves, 0, group);
+                    }
+                });
+            }, FRAME_DELAY_MS);
+        });
+    }
+
+    private void play(Run run, int[][] board, List<Solver.Move> solution, int index, boolean plannedGroup) {
+        if (active != run) return;
+        if (run.moves >= 220 || SystemClock.uptimeMillis() - run.started > 360_000) {
+            reportAndStop(run, "RUN_LIMIT", "Đã đạt giới hạn thời gian hoặc số lượt chạm.");
+            return;
+        }
+        Solver.Move move = solution.get(index);
+        run.moves++;
+        run.lastMove = move;
+        int[][] single = Boolean.TRUE.equals(run.group) ? null : Solver.apply(board, move, false);
+        int[][] group = Boolean.FALSE.equals(run.group) ? null : Solver.apply(board, move, true);
+        tap(run, move.from(), () -> main.postDelayed(() -> tap(run, move.to(), () ->
+                main.postDelayed(() -> observe(run, solution, index, plannedGroup, single, group,
+                        SystemClock.uptimeMillis() + VERIFY_TIMEOUT_MS, null), 490)), 160));
+    }
+
+    private void observe(Run run, List<Solver.Move> solution, int index, boolean plannedGroup, int[][] single,
+                         int[][] group, long deadline, int[][] previous) {
+        capture(run, run.layout, frame -> {
+            int[][] actual = sameDisplay(run, frame) ? frame.reading.board() : null;
+            boolean singleMatch = actual != null && Arrays.deepEquals(actual, single);
+            boolean groupMatch = actual != null && Arrays.deepEquals(actual, group);
+            if ((singleMatch || groupMatch) && Arrays.deepEquals(previous, actual)) {
+                if (Solver.isSolved(actual)) {
+                    stop("Đã xếp xong màn này.");
+                    return;
+                }
+                if (singleMatch != groupMatch) run.group = groupMatch;
+                if (!(plannedGroup ? groupMatch : singleMatch) || index + 1 == solution.size()) plan(run, actual);
+                else play(run, actual, solution, index + 1, plannedGroup);
+                return;
+            }
+            if (SystemClock.uptimeMillis() < deadline) {
+                int[][] observed = singleMatch || groupMatch ? actual : null;
+                main.postDelayed(() -> observe(run, solution, index, plannedGroup, single, group, deadline, observed),
+                        FRAME_DELAY_MS);
+            } else if (actual == null && (single == null || Solver.isSolved(single))
+                    && (group == null || Solver.isSolved(group))) {
+                stop("Đã chạm nước cuối. Xem kết quả trong game.");
+            } else {
+                reportAndStop(run, "MOVE_NOT_VERIFIED", "Bàn chơi không khớp sau lượt chạm.");
+            }
+        });
+    }
+
+    private boolean sameDisplay(Run run, Frame frame) {
+        return frame != null && frame.width == run.screenWidth && frame.height == run.screenHeight;
+    }
+
+    private boolean stillInGame(Run run) {
+        if (active != run) return false;
+        String current = foreground();
+        if (run.target.equals(current)) return true;
+        if (current == null) {
+            reportAndStop(run, "WINDOW_LOST", "Android không còn nhận diện được cửa sổ game.");
+        } else {
+            stop("Bạn đã rời màn chơi. Bot đã dừng.");
+        }
+        return false;
+    }
+
+    private void tap(Run run, int index, Runnable next) {
+        if (!stillInGame(run)) return;
+        BoardVision.Tube tube = run.layout.tubes().get(index);
+        Path path = new Path();
+        path.moveTo(tube.tapX() * run.screenWidth / (float) BoardVision.WIDTH,
+                tube.tapY() * run.screenHeight / (float) run.layout.height());
+        GestureDescription gesture = new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(path, 0, 50)).build();
+        GestureResultCallback callback = new GestureResultCallback() {
+            @Override public void onCompleted(GestureDescription description) {
+                if (active == run) next.run();
+            }
+
+            @Override public void onCancelled(GestureDescription description) {
+                reportAndStop(run, "TOUCH_CANCELLED", "Lượt chạm ống " + (index + 1) + " bị gián đoạn.");
+            }
+        };
+        try {
+            if (!dispatchGesture(gesture, callback, main)) {
+                reportAndStop(run, "TOUCH_REJECTED", "Android từ chối chạm ống " + (index + 1) + ".");
+            }
+        } catch (RuntimeException error) {
+            reportAndStop(run, "TOUCH_ERROR", "Android gặp lỗi khi chạm (" + error.getClass().getSimpleName() + ").");
+        }
+    }
+
+    private void capture(Run run, BoardVision.Layout layout, Consumer<Frame> next) {
+        if (!stillInGame(run)) return;
+        Runnable timeout = () -> reportAndStop(run, "CAPTURE_TIMEOUT", "Android phản hồi quá chậm khi đọc màn hình.");
+        main.postDelayed(timeout, 2500);
+        TakeScreenshotCallback callback = new TakeScreenshotCallback() {
+            @Override public void onSuccess(ScreenshotResult screenshot) {
+                Frame frame = null;
+                String detail = "Android trả về ảnh trống.";
+                try (HardwareBuffer buffer = screenshot.getHardwareBuffer()) {
+                    Bitmap hardware = Bitmap.wrapHardwareBuffer(buffer, screenshot.getColorSpace());
+                    if (hardware != null) {
+                        frame = decode(hardware, layout);
+                        detail = frame.width + " × " + frame.height + (frame.reading == null
+                                ? " — chưa đọc được bàn." : " — đã đọc được bàn.");
+                    }
+                } catch (RuntimeException error) {
+                    detail = "Lỗi xử lý ảnh (" + error.getClass().getSimpleName() + ").";
+                }
+                Frame result = frame != null && frame.reading != null ? frame : null;
+                String observation = detail;
+                main.post(() -> {
+                    main.removeCallbacks(timeout);
+                    if (!stillInGame(run)) return;
+                    run.lastCapture = observation;
+                    if (result != null) run.lastReadBoard = result.reading.board();
+                    next.accept(result);
+                });
+            }
+
+            @Override public void onFailure(int error) {
+                main.post(() -> {
+                    main.removeCallbacks(timeout);
+                    if (!stillInGame(run)) return;
+                    run.lastCapture = "Mã phản hồi Android " + error + ".";
+                    if (error == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) next.accept(null);
+                    else reportAndStop(run, "CAPTURE_FAILED", "Android không chụp được màn hình game.");
+                });
+            }
+        };
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, worker, callback);
+        } catch (RuntimeException error) {
+            main.removeCallbacks(timeout);
+            reportAndStop(run, "CAPTURE_ERROR", "Android gặp lỗi khi chụp (" + error.getClass().getSimpleName() + ").");
+        }
+    }
+
+    private Frame decode(Bitmap hardware, BoardVision.Layout layout) {
+        int width = hardware.getWidth(), height = hardware.getHeight();
+        try {
+            if (height <= width) return new Frame(null, width, height);
+            int scaledHeight = Math.round(height * BoardVision.WIDTH / (float) width);
+            Bitmap readable = hardware.copy(Bitmap.Config.ARGB_8888, false);
+            if (readable == null) return new Frame(null, width, height);
+            try {
+                Bitmap resized = Bitmap.createScaledBitmap(readable, BoardVision.WIDTH, scaledHeight, true);
+                try {
+                    int[] pixels = new int[BoardVision.WIDTH * scaledHeight];
+                    resized.getPixels(pixels, 0, BoardVision.WIDTH, 0, 0, BoardVision.WIDTH, scaledHeight);
+                    BoardVision.Reading reading = new BoardVision(pixels, scaledHeight).read(layout);
+                    return new Frame(reading, width, height);
+                } finally {
+                    if (resized != readable) resized.recycle();
+                }
+            } finally {
+                readable.recycle();
+            }
+        } finally {
+            hardware.recycle();
+        }
+    }
+
+    private void stop(String message) {
+        active = null;
+        updateButton();
+        show(message);
+    }
+
+    private void reportAndStop(Run run, String code, String message) {
+        if (active != run) return;
+        String time = LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss dd/MM/yyyy"));
+        String mode = run.group == null ? "chưa xác định" : run.group ? "nhiều viên" : "một viên";
+        StringBuilder report = new StringBuilder()
+                .append(code).append('\n').append(message).append("\n\n")
+                .append(time).append(" · Android ").append(Build.VERSION.RELEASE).append('\n')
+                .append("Lượt ").append(run.moves).append(" · ").append(mode).append('\n')
+                .append("Ảnh gần nhất: ").append(run.lastCapture);
+        if (run.lastMove != null) {
+            report.append("\nỐng nguồn → đích: ").append(run.lastMove.from() + 1)
+                    .append(" → ").append(run.lastMove.to() + 1);
+        }
+        if (run.lastReadBoard != null) {
+            report.append("\nBàn đọc được gần nhất: ").append(Arrays.deepToString(run.lastReadBoard));
+        }
+        LastReport.save(this, report.toString());
+        stop(message + " Đã lưu báo lỗi trong app.");
+    }
+
+    private void show(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
+
+    @Override public void onInterrupt() {
+        if (active != null) reportAndStop(active, "SERVICE_INTERRUPTED", "Android đã tạm ngắt bot.");
+    }
+
+    @Override public void onDestroy() {
+        active = null;
+        main.removeCallbacksAndMessages(null);
+        worker.shutdownNow();
+        if (button != null) windows.removeView(button);
+        super.onDestroy();
+    }
+}

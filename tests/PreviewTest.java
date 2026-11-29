@@ -1,0 +1,92 @@
+package vn.ballsortbot;
+
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
+import java.io.File;
+import java.util.Arrays;
+import java.util.List;
+import javax.imageio.ImageIO;
+
+public final class PreviewTest {
+    private static final int[][] SAMPLE = {
+        {0, 1, 2, 3}, {2, 2, 4, 3}, {1, 0, 4, 0}, {3, 1, 2, 3}, {4, 0, 4, 1}, {}, {}
+    };
+
+    public static void main(String[] args) throws Exception {
+        BufferedImage input = ImageIO.read(new File(args[0]));
+        int width = BoardVision.WIDTH;
+        int height = Math.round(width * input.getHeight() / (float) input.getWidth());
+        for (double scale : new double[]{1, 0.84, 0.7, 1.11}) {
+            BufferedImage copy = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+            Graphics2D painter = copy.createGraphics();
+            painter.setColor(new Color(31, 31, 31));
+            painter.fillRect(0, 0, width, height);
+            painter.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            int w = (int) Math.round(scale * width);
+            int h = (int) Math.round(scale * height);
+            painter.drawImage(input, (width - w) / 2, (height - h) / 2, w, h, null);
+            painter.dispose();
+            BoardVision vision = vision(copy);
+            BoardVision.Reading reading = vision.read(null);
+            require(reading != null, "Could not recognize screenshot at scale " + scale);
+            require(reading.layout().locked().size() == 1, "Locked tube count");
+            require(Arrays.deepEquals(SAMPLE, reading.board()), "Tube contents " + Arrays.deepToString(reading.board()));
+            require(Arrays.deepEquals(SAMPLE, vision.read(reading.layout()).board()), "Reuse calibrated layout");
+            for (boolean group : new boolean[] {false, true}) {
+                solve(reading.board(), group);
+            }
+            if (scale == 1) {
+                testMovement(copy, reading);
+                painter = copy.createGraphics();
+                painter.setColor(Color.BLACK);
+                painter.fillRect(0, 230, width, height - 230);
+                painter.dispose();
+                require(vision(copy).read(reading.layout()) == null, "Reject obscured board");
+            }
+        }
+    }
+
+    private static BoardVision vision(BufferedImage image) {
+        return new BoardVision(image.getRGB(0, 0, image.getWidth(), image.getHeight(), null, 0, image.getWidth()),
+                image.getHeight());
+    }
+
+    private static void testMovement(BufferedImage image, BoardVision.Reading initial) {
+        int[][] next = Solver.apply(initial.board(), new Solver.Move(0, 5), false);
+        BoardVision.Tube source = initial.layout().tubes().get(0);
+        BoardVision.Tube destination = initial.layout().tubes().get(5);
+        BoardVision.Tube empty = initial.layout().tubes().get(6);
+        int sourceY = (int) Math.round(source.y() + 43 * source.scale());
+        int destinationY = (int) Math.round(destination.y() + 181 * destination.scale());
+        int emptyY = (int) Math.round(empty.y() + 43 * empty.scale());
+        BufferedImage orange = image.getSubimage(source.tapX() - 13, sourceY - 12, 26, 24);
+        BufferedImage blank = image.getSubimage(empty.tapX() - 13, emptyY - 12, 26, 24);
+        Graphics2D painter = image.createGraphics();
+        painter.drawImage(orange, destination.tapX() - 13, destinationY - 12, null);
+        painter.drawImage(blank, source.tapX() - 13, sourceY - 12, null);
+        painter.dispose();
+        BoardVision.Reading moved = vision(image).read(initial.layout());
+        require(moved != null && Arrays.deepEquals(next, moved.board()), "Verify a changed board using the same palette");
+    }
+
+    private static void solve(int[][] initial, boolean group) {
+        List<Solver.Move> moves = Solver.solve(initial, group);
+        require(moves != null && !moves.isEmpty(), "Find solution");
+        int[][] board = initial;
+        for (Solver.Move move : moves) {
+            int[] source = board[move.from()];
+            int[] destination = board[move.to()];
+            require(source.length > 0 && destination.length < 4
+                    && (destination.length == 0 || destination[destination.length - 1] == source[source.length - 1]),
+                    "Legal move");
+            board = Solver.apply(board, move, group);
+        }
+        require(Solver.isSolved(board), "Solve board");
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) throw new AssertionError(message);
+    }
+}

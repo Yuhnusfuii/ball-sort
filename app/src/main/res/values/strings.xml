@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Ball Sort Bot</string>
+    <string name="access_description">Đọc màu bi trên màn hình và chạm vào các ống sau khi bạn bấm Chạy. Mỗi lần chỉ xử lý một màn.</string>
+</resources>

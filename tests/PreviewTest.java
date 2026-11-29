@@ -30,7 +30,7 @@ public final class PreviewTest {
             require(Arrays.deepEquals(SAMPLE, reading.board()), "Tube contents " + Arrays.deepToString(reading.board()));
             require(Arrays.deepEquals(SAMPLE, vision.read(reading.layout()).board()), "Reuse calibrated layout");
             for (boolean group : new boolean[] {false, true}) {
-                solve(reading.board(), group);
+                solve(reading.board(), group, 4);
             }
             if (scale == 1) {
                 testMovement(copy, reading);
@@ -51,10 +51,24 @@ public final class PreviewTest {
                         "Read capped tube with existing layout at scale " + scale);
                 BoardVision.Reading resumed = capped.read(null);
                 require(resumed != null && resumed.layout().locked().size() == 1
-                        && resumed.board().length == 7 && Solver.isComplete(resumed.board()[1]),
+                        && resumed.board().length == 7 && Solver.isComplete(resumed.board()[1], 4),
                         "Resume a board with a capped tube at scale " + scale);
-                solve(continued.board(), false);
-                solve(resumed.board(), true);
+                solve(continued.board(), false, 4);
+                solve(resumed.board(), true, 4);
+            }
+        }
+        if (args.length > 2) {
+            BufferedImage five = ImageIO.read(new File(args[2]));
+            int[][] expected = {{0, 1, 2, 2, 2}, {2, 1, 2, 1, 0}, {1, 0, 1, 0, 0}, {}, {}};
+            for (double scale : new double[]{1, 0.84, 0.7}) {
+                BoardVision frame = vision(scaled(five, height, scale));
+                BoardVision.Reading reading = frame.read(null);
+                require(reading != null && reading.layout().capacity() == 5 && reading.layout().locked().size() == 1,
+                        "Detect five-slot Classic board at " + scale);
+                require(Arrays.deepEquals(expected, reading.board()), "Read all five slots");
+                require(Arrays.deepEquals(expected, frame.read(reading.layout()).board()), "Reuse five-slot layout");
+                solve(reading.board(), false, 5);
+                solve(reading.board(), true, 5);
             }
         }
     }
@@ -79,7 +93,7 @@ public final class PreviewTest {
     }
 
     private static void testMovement(BufferedImage image, BoardVision.Reading initial) {
-        int[][] next = Solver.apply(initial.board(), new Solver.Move(0, 5), false);
+        int[][] next = Solver.apply(initial.board(), new Solver.Move(0, 5), false, 4);
         BoardVision.Tube source = initial.layout().tubes().get(0);
         BoardVision.Tube destination = initial.layout().tubes().get(5);
         BoardVision.Tube empty = initial.layout().tubes().get(6);
@@ -96,19 +110,19 @@ public final class PreviewTest {
         require(moved != null && Arrays.deepEquals(next, moved.board()), "Verify a changed board using the same palette");
     }
 
-    private static void solve(int[][] initial, boolean group) {
-        List<Solver.Move> moves = Solver.solve(initial, group);
+    private static void solve(int[][] initial, boolean group, int capacity) {
+        List<Solver.Move> moves = Solver.solve(initial, group, capacity);
         require(moves != null && !moves.isEmpty(), "Find solution");
         int[][] board = initial;
         for (Solver.Move move : moves) {
             int[] source = board[move.from()];
             int[] destination = board[move.to()];
-            require(source.length > 0 && destination.length < 4
+            require(source.length > 0 && destination.length < capacity
                     && (destination.length == 0 || destination[destination.length - 1] == source[source.length - 1]),
                     "Legal move");
-            board = Solver.apply(board, move, group);
+            board = Solver.apply(board, move, group, capacity);
         }
-        require(Solver.isSolved(board), "Solve board");
+        require(Solver.isSolved(board, capacity), "Solve board");
     }
 
     private static void require(boolean condition, String message) {

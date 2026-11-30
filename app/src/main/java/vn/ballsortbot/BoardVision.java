@@ -35,6 +35,10 @@ final class BoardVision {
     }
 
     record ColorSample(double red, double green, double blue, boolean peripheral) {
+        boolean nearGray() {
+            return Math.max(red, Math.max(green, blue)) - Math.min(red, Math.min(green, blue)) < 0.15;
+        }
+
         double distance(ColorSample other) {
             double r = red - other.red, g = green - other.green, b = blue - other.blue;
             if (peripheral || other.peripheral) {
@@ -123,13 +127,13 @@ final class BoardVision {
             boolean gap = false;
             for (int slot = 0; slot < capacity; slot++) {
                 ColorSample color = ball(tube, slot);
+                if ((color == null || color.nearGray()) && questionBall(tube, slot)) {
+                    if (gap) return null;
+                    balls.add(Solver.UNKNOWN);
+                    hidden++;
+                    continue;
+                }
                 if (color == null) {
-                    if (questionBall(tube, slot)) {
-                        if (gap) return null;
-                        balls.add(Solver.UNKNOWN);
-                        hidden++;
-                        continue;
-                    }
                     if (fullyCovered(tube, slot)) {
                         if (gap || blindTube >= 0) return null;
                         blindTube = i;
@@ -398,17 +402,27 @@ final class BoardVision {
     private boolean hasLock(Tube tube) {
         int white = 0;
         int total = 0;
+        int openRows = 0;
         int offset = 23 * (tube.capacity - 4);
         for (int dy = 82 + offset; dy <= 120 + offset; dy += 2) {
+            boolean left = false, right = false, darkCenter = false;
             for (int dx = -13; dx <= 13; dx += 2) {
                 int x = at(tube.x + dx * tube.scale), y = at(tube.y + dy * tube.scale);
                 if (covered(x, y)) continue;
                 int rgb = rgb(x, y);
-                if (min(rgb) >= 190 && max(rgb) - min(rgb) < 30) white++;
+                if (min(rgb) >= 235 && max(rgb) - min(rgb) < 16) {
+                    white++;
+                    if (dx <= -5) left = true;
+                    if (dx >= 5) right = true;
+                } else if (Math.abs(dx) <= 3 && max(rgb) < 90) {
+                    darkCenter = true;
+                }
                 total++;
             }
+            if (left && right && darkCenter) openRows++;
         }
-        return total >= 12 && white > total * 0.25;
+        // The shackle encloses a dark gap even when the neighboring balls are pure white.
+        return total >= 12 && white > total * 0.25 && openRows >= 2;
     }
 
     private boolean questionBall(Tube tube, int slot) {
@@ -422,7 +436,9 @@ final class BoardVision {
                 samples++;
                 if (max(pixel) - min(pixel) > 22) continue;
                 if (min(pixel) >= 70 && max(pixel) < 205) neutral++;
-                if (min(pixel) >= 205 && Math.abs(dx) <= 9) white++;
+                if (min(pixel) >= 205 && Math.abs(dx) <= 9 && dy >= 0
+                        && min(pixel) - max(rgb(at(tube.x - 11 * tube.scale), y)) > 50
+                        && min(pixel) - max(rgb(at(tube.x + 11 * tube.scale), y)) > 50) white++;
             }
         }
         return neutral > samples * 0.60 && white >= 4;
@@ -463,7 +479,8 @@ final class BoardVision {
                 int rgb = rgb(x, y);
                 total++;
                 int min = min(rgb), max = max(rgb);
-                if (max < 74 || max - min < 34 || (max - min) * 3 < max) continue;
+                // White, pastel and shaded balls also stand out against the dark glass.
+                if (max < 64 || (max < 82 && max - min < 18)) continue;
                 colored++;
                 // Normalize most of the brightness variation from the ball's shading.
                 double divisor = 156 + max * 0.4;
@@ -478,10 +495,11 @@ final class BoardVision {
 
     private static int closest(ColorSample sample, List<ColorSample> palette) {
         int match = -1;
-        double limit = 0.16;
+        double limit = Double.POSITIVE_INFINITY;
         for (int i = 0; i < palette.size(); i++) {
             double distance = sample.distance(palette.get(i));
-            if (distance < limit) {
+            double tolerance = sample.peripheral || palette.get(i).peripheral ? 0.16 : 0.10;
+            if (distance < tolerance && distance < limit) {
                 match = i;
                 limit = distance;
             }

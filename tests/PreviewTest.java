@@ -21,6 +21,15 @@ public final class PreviewTest {
         BufferedImage input = ImageIO.read(new File(args[0]));
         int width = BoardVision.WIDTH;
         int height = Math.round(width * input.getHeight() / (float) input.getWidth());
+        if (args.length > 7) manyColors(args[7], height, new int[][] {
+                {0,1,2,3}, {1,4,4,0}, {5,6,5,5}, {4,1,7,8}, {3,2,3,7}, {5,6,3,7},
+                {8,1,4,7}, {8,0,0,6}, {2,2,6,8}, {}, {}
+        });
+        if (args.length > 8) manyColors(args[8], height, new int[][] {
+                {0,1,2,3}, {4,5,3,6}, {7,8,9,2}, {0,10,2,1}, {1,0,6,11},
+                {1,11,11,9}, {5,6,2,8}, {4,7,7,4}, {9,7,3,3}, {4,5,9,10},
+                {0,5,8,10}, {8,6,10,11}, {}, {}
+        });
         for (double scale : new double[]{1, 0.84, 0.7, 1.11}) {
             BufferedImage copy = scaled(input, height, scale);
             BoardVision vision = vision(copy);
@@ -80,6 +89,23 @@ public final class PreviewTest {
                 require(Arrays.deepEquals(expected, frame.read(reading.layout()).board()), "Reuse five-slot layout");
                 solve(reading.board(), false, reading.layout().rules());
                 solve(reading.board(), true, reading.layout().rules());
+            }
+        }
+    }
+
+    private static void manyColors(String path, int height, int[][] expected) throws Exception {
+        BufferedImage input = ImageIO.read(new File(path));
+        for (double scale : new double[]{1, 0.84, 0.7}) {
+            BoardVision frame = vision(scaled(input, height, scale));
+            BoardVision.Reading reading = frame.read(null);
+            require(reading != null && Arrays.deepEquals(reading.board(), expected),
+                    "Read all colors in " + path + " at " + scale + ": "
+                            + (reading == null ? "null" : Arrays.deepToString(reading.board())));
+            require(reading.layout().locked().size() == 1, "Recognize only the padlock");
+            require(Arrays.deepEquals(expected, frame.read(reading.layout()).board()), "Reuse the palette");
+            if (scale == 1) {
+                solve(expected, false, reading.layout().rules());
+                solve(expected, true, reading.layout().rules());
             }
         }
     }
@@ -206,6 +232,13 @@ public final class PreviewTest {
                     int cy = y + 26 + slot * 28;
                     g.drawImage(input, x + 10, cy - 12, x + 34, cy + 12,
                             bx - 40, by - 40, bx + 40, by + 40, null);
+                    if (rows == 5) {
+                        // Give each stack a distinct color while preserving the same solvable shuffle.
+                        int id = slot < 2 ? (i + 1) % (count - 3) : i;
+                        g.setColor(id == 31 ? Color.WHITE : new Color(88 + 50 * (id % 4),
+                                88 + 50 * (id / 4 % 4), 88 + 100 * (id / 16)));
+                        g.fillOval(x + 10, cy - 12, 24, 24);
+                    }
                 }
             }
         }
@@ -216,6 +249,11 @@ public final class PreviewTest {
                 "Read " + rows + " rows including the locked tube");
         require(r.layout().rules().hidden() == 0 && Arrays.stream(r.layout().rules().totals()).sum() == 4*(count-3),
                 "Count every ball on the dense board");
+        if (rows == 5) {
+            require(r.layout().palette().size() == count - 3
+                    && Arrays.stream(r.layout().rules().totals()).allMatch(n -> n == 4),
+                    "Keep all 32 generated colors distinct");
+        }
         require(Arrays.deepEquals(r.board(), frame.read(r.layout()).board()), "Verify dense board");
         solve(r.board(), true, r.layout().rules());
         solve(r.board(), false, r.layout().rules());

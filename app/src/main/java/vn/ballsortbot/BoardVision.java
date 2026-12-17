@@ -244,7 +244,7 @@ final class BoardVision {
                 int length = x - start;
                 if (length < 14 || length > 113) continue;
                 double center = (start + x - 1) / 2.0;
-                if (insideDetectedTube(tubes, center, y)) continue;
+                if (insideDetectedTube(tubes, center, y, length)) continue;
                 Tube detected = null;
                 for (double fraction : WALL_PROBES) {
                     if (detected != null) break;
@@ -257,6 +257,16 @@ final class BoardVision {
             double[] widths = tubes.stream().mapToDouble(Tube::scale).sorted().toArray();
             double median = widths[widths.length / 2];
             tubes.removeIf(tube -> Math.abs(tube.scale - median) > median * 0.15);
+            if (tubes.size() >= 3) {
+                double[] cleanWidths = tubes.stream().mapToDouble(Tube::scale).sorted().toArray();
+                double boardScale = cleanWidths[cleanWidths.length / 2];
+                for (int i = 0; i < tubes.size(); i++) {
+                    Tube t = tubes.get(i);
+                    if (Math.abs(t.scale - boardScale) <= boardScale * 0.05) {
+                        tubes.set(i, new Tube(t.x, t.y, boardScale, t.capacity));
+                    }
+                }
+            }
         }
         recoverCoveredRims(tubes);
         tubes.sort(Comparator.comparingInt(Tube::y));
@@ -287,7 +297,7 @@ final class BoardVision {
                 // Measure the walls below the counters and verify the curved bottom.
                 int y = at(row.y + (43 + 46 * (row.capacity - 1) - 10) * row.scale);
                 int span = at(63 * row.scale);
-                int left = locateWall(x, span, y, -1), right = locateWall(x, span, y, 1);
+                double left = locateWall(x, span, y, -1), right = locateWall(x, span, y, 1);
                 if (left < 0 || right < 0) continue;
                 double width = (right - left) / 48.0;
                 Tube tube = new Tube((left + right) / 2.0, row.y, width, row.capacity);
@@ -298,26 +308,32 @@ final class BoardVision {
     }
 
     private boolean insideDetectedTube(List<Tube> tubes, double x, int y) {
+        return insideDetectedTube(tubes, x, y, -1);
+    }
+
+    private boolean insideDetectedTube(List<Tube> tubes, double x, int y, int length) {
         for (Tube tube : tubes) {
-            if (Math.abs(x - tube.x) < 24 * tube.scale && y >= tube.y - 16 * tube.scale
-                    && y < tube.y + (21 + 46 * tube.capacity) * tube.scale) return true;
+            boolean matchesLength = length < 0 || (length >= 48 * tube.scale && length <= 72 * tube.scale);
+            if (matchesLength && Math.abs(x - tube.x) < 24 * tube.scale && y >= tube.y - 16 * tube.scale
+                    && y < tube.y + (16 + 46 * tube.capacity) * tube.scale) return true;
         }
         return false;
     }
 
     private Tube detectTube(double center, int length, int y, int sideY, boolean capped) {
-        int left = locateWall(center, length, sideY, -1);
-        int right = locateWall(center, length, sideY, 1);
+        double left = locateWall(center, length, sideY, -1);
+        double right = locateWall(center, length, sideY, 1);
         if (left < 0 || right < 0) return null;
         double scale = (right - left) / 48.0;
         if (capped && (length < 53 * scale || length > 65 * scale)) return null;
         int maxCapacity = (int) ((height - y) / (46 * scale)) + 1;
         // Stop at the first gap in both glass walls, before a tube in the next row.
         int gap = 0;
+        int leftX = at(left), rightX = at(right);
         Tube probe = new Tube((left + right) / 2.0, capped ? y + at(10 * scale) : y, scale, 1);
         for (int dy = 30; dy < 46 * maxCapacity; dy += 4) {
             int probeY = at(probe.y + dy * scale);
-            if (covered(left, probeY) || covered(right, probeY)) { gap = 0; continue; }
+            if (covered(leftX, probeY) || covered(rightX, probeY)) { gap = 0; continue; }
             if (edge(probe, -24, dy, 3, 0) || edge(probe, 24, dy, 3, 0)) gap = 0;
             else if (++gap >= 4) {
                 maxCapacity = Math.min(maxCapacity, 1 + dy / 46);
@@ -332,14 +348,23 @@ final class BoardVision {
         return null;
     }
 
-    private int locateWall(double center, int length, int y, int sign) {
+    private double locateWall(double center, int length, int y, int sign) {
         int boundary = at(center + sign * length * 0.51);
         int inner = at(center + sign * length * 0.31);
         for (int x = boundary; x != inner; x -= sign) {
             if (gray(x, y) && gray(x, y + 3) && gray(x, y + 6)) {
-                int end = x;
-                while (end != inner && gray(end - sign, y)) end -= sign;
-                return (x + end) / 2;
+                double weighted = 0, total = 0;
+                for (int row : new int[]{y, y + 3, y + 6}) {
+                    int end = x;
+                    while (end != inner && gray(end - sign, row)) end -= sign;
+                    int lo = Math.min(x, end), hi = Math.max(x, end);
+                    for (int px = lo; px <= hi; px++) {
+                        int lum = max(rgb(px, row));
+                        weighted += px * lum;
+                        total += lum;
+                    }
+                }
+                return total > 0 ? weighted / total : x;
             }
         }
         return -1;

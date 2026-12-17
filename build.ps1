@@ -3,8 +3,8 @@ param(
     [string]$Jdk = 'C:\Program Files\Android\openjdk\jdk-21.0.8',
     [string]$BuildToolsVersion = '36.0.0',
     [string]$Platform = 'android-36',
-    [int]$VersionCode = 11,
-    [string]$VersionName = '1.10',
+    [int]$VersionCode = 12,
+    [string]$VersionName = '1.11',
     [string]$SigningKey = (Join-Path $PSScriptRoot 'build\local-signing.jks'),
     [switch]$CreateSigningKey
 )

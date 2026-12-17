@@ -3,30 +3,15 @@ package vn.ballsortbot;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 
 final class Solver {
     static final int UNKNOWN = -1;
+    private static final long SOLVE_DEADLINE_NS = 2_200_000_000L;
+    private static final int MAX_TABLE_POW2 = 18;
+
     record Move(int from, int to) {}
-    private enum Destination { PURE_MERGE, OTHER_MERGE, ANY_MERGE, EMPTY }
-
-    private final Map<String, Integer> visited = new HashMap<>();
-    private final List<Move> path = new ArrayList<>();
-    private long deadline = System.nanoTime() + 2_500_000_000L;
-    private int depthLimit = 180;
-    private final int visitedLimit;
-    private final boolean group;
-    private final Rules rules;
-
-    private Solver(boolean group, Rules rules) {
-        int slots = Arrays.stream(rules.capacities).sum();
-        int estimatedBytesPerState = 112 + 2 * (slots + 2 * rules.capacities.length);
-        this.visitedLimit = Math.min(220_000, 24_000_000 / estimatedBytesPerState);
-        this.group = group;
-        this.rules = rules;
-    }
 
     record Rules(int[] capacities, int[] totals, int hidden, boolean[] sealed) {
         boolean complete(int[] tube, int index) {
@@ -50,32 +35,336 @@ final class Solver {
         }
     }
 
-    static List<Move> solve(int[][] board, boolean group, Rules rules) {
-        Solver search = new Solver(group, rules);
-        search.depthLimit = Math.max(180, Arrays.stream(rules.capacities).sum() * 3);
-        if (rules.hidden > 0) {
-            Move direct = search.preferredReveal(board);
-            if (direct != null) return List.of(direct);
-            // Search for the shortest visible sequence that uncovers one ball.
-            for (int depth = 1; depth <= 180 && System.nanoTime() < search.deadline; depth++) {
-                search.depthLimit = depth;
-                search.visited.clear();
-                if (search.visit(board, 0)) return search.path;
+    /** Open-addressed 128-bit board-hash transposition table to avoid per-state String/HashMap allocation. */
+    private static final class FastBoardSet {
+        private long[] k1;
+        private long[] k2;
+        private int[] depths;
+        private int mask;
+        private int size;
+
+        FastBoardSet(int initialPow2) {
+            int cap = 1 << initialPow2;
+            k1 = new long[cap];
+            k2 = new long[cap];
+            depths = new int[cap];
+            Arrays.fill(depths, -1);
+            mask = cap - 1;
+        }
+
+        boolean visit(long h1, long h2, int depth) {
+            if ((size + 1) * 10 >= k1.length * 7) {
+                if (k1.length >= (1 << MAX_TABLE_POW2)) return false;
+                rehash();
             }
-            return null;
+            int idx = (int) (h1 ^ (h1 >>> 32)) & mask;
+            while (depths[idx] != -1) {
+                if (k1[idx] == h1 && k2[idx] == h2) {
+                    if (depths[idx] <= depth) return false;
+                    depths[idx] = depth;
+                    return true;
+                }
+                idx = (idx + 1) & mask;
+            }
+            k1[idx] = h1;
+            k2[idx] = h2;
+            depths[idx] = depth;
+            size++;
+            return true;
         }
-        if (!search.visit(board, 0)) return null;
-        List<Move> best = new ArrayList<>(search.path);
-        int minimum = search.remainingMoves(board);
-        search.deadline = Math.min(search.deadline, System.nanoTime() + 90_000_000L);
-        while (best.size() > minimum && System.nanoTime() < search.deadline) {
-            search.depthLimit = best.size() - 1;
-            search.path.clear();
-            search.visited.clear();
-            if (!search.visit(board, 0)) break;
-            best = new ArrayList<>(search.path);
+
+        private void rehash() {
+            int newCap = k1.length << 1;
+            long[] nk1 = new long[newCap];
+            long[] nk2 = new long[newCap];
+            int[] nd = new int[newCap];
+            Arrays.fill(nd, -1);
+            int nMask = newCap - 1;
+            for (int i = 0; i < k1.length; i++) {
+                if (depths[i] == -1) continue;
+                int idx = (int) (k1[i] ^ (k1[i] >>> 32)) & nMask;
+                while (nd[idx] != -1) idx = (idx + 1) & nMask;
+                nk1[idx] = k1[i];
+                nk2[idx] = k2[i];
+                nd[idx] = depths[i];
+            }
+            k1 = nk1;
+            k2 = nk2;
+            depths = nd;
+            mask = nMask;
         }
-        return best;
+    }
+
+    private final boolean group;
+    private final Rules rules;
+    private final boolean uniformCaps;
+    private final int finalRuns;
+    private final int maxNodes;
+    private final int depthLimit;
+    private final long deadline;
+    private final long[] tubeBuf;
+    private final long[] hashPair = new long[2];
+
+    private Solver(boolean group, Rules rules) {
+        this.group = group;
+        this.rules = rules;
+        int n = rules.capacities.length;
+        int cap0 = n > 0 ? rules.capacities[0] : 4;
+        boolean sameCap = true;
+        int minCap = Integer.MAX_VALUE;
+        int totalSlots = 0;
+        for (int c : rules.capacities) {
+            totalSlots += c;
+            if (c != cap0) sameCap = false;
+            if (c < minCap) minCap = c;
+        }
+        this.uniformCaps = sameCap;
+        if (minCap <= 0) minCap = 4;
+        int idealRuns = rules.totals.length;
+        for (int total : rules.totals) {
+            idealRuns += Math.max(0, (total + minCap - 1) / minCap - 1);
+        }
+        this.finalRuns = idealRuns;
+        int estBytesPerNode = 120 + 6 * n + 4 * cap0;
+        this.maxNodes = Math.min(160_000, Math.max(4_096, 28_000_000 / estBytesPerNode));
+        this.depthLimit = Math.max(180, totalSlots * 4);
+        this.deadline = System.nanoTime() + SOLVE_DEADLINE_NS;
+        this.tubeBuf = new long[n];
+    }
+
+    static List<Move> solve(int[][] board, boolean group, Rules rules) {
+        if (rules.solved(board)) return List.of();
+        Solver solver = new Solver(group, rules);
+        if (rules.hidden > 0) {
+            Move direct = solver.preferredReveal(board);
+            if (direct != null) return List.of(direct);
+        }
+        return solver.searchBestFirst(board);
+    }
+
+    private List<Move> searchBestFirst(int[][] start) {
+        boolean revealMode = rules.hidden > 0;
+        int n = start.length;
+        FastBoardSet visited = new FastBoardSet(14);
+        ArrayList<int[][]> boards = new ArrayList<>(1024);
+        int[] parent = new int[maxNodes];
+        short[] moveFrom = new short[maxNodes];
+        short[] moveTo = new short[maxNodes];
+        int[] nodeDepth = new int[maxNodes];
+        int[] nodeScore = new int[maxNodes];
+        int[] heap = new int[maxNodes];
+        int heapSize = 0;
+
+        boards.add(start);
+        parent[0] = -1;
+        nodeDepth[0] = 0;
+        nodeScore[0] = score(start, 0, revealMode);
+        heap[heapSize++] = 0;
+        hashBoard(start);
+        visited.visit(hashPair[0], hashPair[1], 0);
+
+        BitSet triedEmpty = new BitSet();
+        int expansions = 0;
+
+        while (heapSize > 0 && boards.size() < maxNodes - 2) {
+            if ((expansions++ & 127) == 0 && (System.nanoTime() >= deadline || Thread.currentThread().isInterrupted())) {
+                return null;
+            }
+            int curIdx = heap[0];
+            heap[0] = heap[--heapSize];
+            siftDown(heap, heapSize, nodeScore, 0);
+
+            int[][] board = boards.get(curIdx);
+            int depth = nodeDepth[curIdx];
+            if (!revealMode && rules.solved(board)) {
+                return reconstruct(curIdx, parent, moveFrom, moveTo);
+            }
+            if (depth >= depthLimit) continue;
+
+            if (!revealMode && uniformCaps) {
+                Move dominant = findDominantMove(board);
+                if (dominant != null) {
+                    int nextDepth = depth + 1;
+                    int[][] next = apply(board, dominant, group, rules.capacities[dominant.to]);
+                    int childIdx = boards.size();
+                    boards.add(next);
+                    parent[childIdx] = curIdx;
+                    moveFrom[childIdx] = (short) dominant.from;
+                    moveTo[childIdx] = (short) dominant.to;
+                    if (rules.solved(next)) {
+                        return reconstruct(childIdx, parent, moveFrom, moveTo);
+                    }
+                    hashBoard(next);
+                    if (visited.visit(hashPair[0], hashPair[1], nextDepth)) {
+                        nodeDepth[childIdx] = nextDepth;
+                        nodeScore[childIdx] = score(next, nextDepth, false);
+                        heap[heapSize] = childIdx;
+                        siftUp(heap, nodeScore, heapSize++);
+                    }
+                    continue;
+                }
+            }
+
+            for (int from = 0; from < n; from++) {
+                int[] src = board[from];
+                if (src.length == 0 || rules.complete(src, from)) continue;
+                int srcTop = src[src.length - 1];
+                if (srcTop < 0) continue;
+                int srcRun = topRun(src);
+                boolean srcPure = srcRun == src.length;
+                triedEmpty.clear();
+
+                for (int to = 0; to < n; to++) {
+                    if (to == from) continue;
+                    int[] dst = board[to];
+                    int capTo = rules.capacities[to];
+                    if (dst.length == capTo) continue;
+                    if (dst.length == 0) {
+                        if (srcPure && rules.capacities[from] == capTo) continue;
+                        if (triedEmpty.get(capTo)) continue;
+                        triedEmpty.set(capTo);
+                    } else {
+                        if (dst[dst.length - 1] != srcTop) continue;
+                        if (!revealMode && srcPure && topRun(dst) == dst.length && rules.capacities[from] == capTo) {
+                            if (src.length > dst.length || (src.length == dst.length && from > to)) continue;
+                        }
+                    }
+
+                    int nextDepth = depth + 1;
+                    int[][] next = apply(board, new Move(from, to), group, capTo);
+                    boolean goal = revealMode ? exposesUnknown(next, from) : rules.solved(next);
+                    if (goal) {
+                        int winIdx = boards.size();
+                        boards.add(next);
+                        parent[winIdx] = curIdx;
+                        moveFrom[winIdx] = (short) from;
+                        moveTo[winIdx] = (short) to;
+                        return reconstruct(winIdx, parent, moveFrom, moveTo);
+                    }
+
+                    hashBoard(next);
+                    if (!visited.visit(hashPair[0], hashPair[1], nextDepth)) continue;
+
+                    int childIdx = boards.size();
+                    boards.add(next);
+                    parent[childIdx] = curIdx;
+                    moveFrom[childIdx] = (short) from;
+                    moveTo[childIdx] = (short) to;
+                    nodeDepth[childIdx] = nextDepth;
+                    nodeScore[childIdx] = score(next, nextDepth, revealMode);
+                    heap[heapSize] = childIdx;
+                    siftUp(heap, nodeScore, heapSize++);
+                    if (boards.size() >= maxNodes - 2) return null;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Returns a strictly dominant merge on uniform-capacity full-info boards to skip redundant branching. */
+    private Move findDominantMove(int[][] board) {
+        for (int from = 0; from < board.length; from++) {
+            int[] src = board[from];
+            if (src.length == 0 || rules.complete(src, from)) continue;
+            int srcTop = src[src.length - 1];
+            int srcRun = topRun(src);
+            boolean srcPure = srcRun == src.length;
+            int moved = group ? srcRun : 1;
+            for (int to = 0; to < board.length; to++) {
+                if (to == from) continue;
+                int[] dst = board[to];
+                int capTo = rules.capacities[to];
+                int space = capTo - dst.length;
+                if (space <= 0 || dst.length == 0 || dst[dst.length - 1] != srcTop) continue;
+                if (topRun(dst) != dst.length) continue;
+                if (srcPure && moved <= space && (src.length < dst.length || (src.length == dst.length && from < to))) {
+                    return new Move(from, to);
+                }
+                if (dst.length + Math.min(moved, space) == capTo) {
+                    return new Move(from, to);
+                }
+            }
+        }
+        return null;
+    }
+
+    private int score(int[][] board, int depth, boolean revealMode) {
+        return revealMode ? scoreHidden(board, depth) : scoreFull(board, depth);
+    }
+
+    private int scoreFull(int[][] board, int depth) {
+        int runs = 0, mixed = 0, pureStacks = 0, empty = 0, complete = 0;
+        int totalBalls = 0, bottomSum = 0, buried = 0;
+        for (int i = 0; i < board.length; i++) {
+            int[] tube = board[i];
+            if (tube.length == 0) {
+                empty++;
+                continue;
+            }
+            totalBalls += tube.length;
+            if (rules.complete(tube, i)) {
+                complete++;
+                runs++;
+                bottomSum += tube.length;
+                continue;
+            }
+            runs++;
+            int bottom = 1;
+            boolean isMixed = false;
+            for (int j = 1; j < tube.length; j++) {
+                if (tube[j] != tube[j - 1]) {
+                    runs++;
+                    isMixed = true;
+                } else if (!isMixed) {
+                    bottom++;
+                }
+                if (isMixed) buried++;
+            }
+            if (isMixed) mixed++;
+            else pureStacks++;
+            bottomSum += bottom;
+        }
+        int remainingToPlace = totalBalls - bottomSum;
+        int h = Math.max(runs - finalRuns, group ? 0 : buried) * 16
+                + remainingToPlace * 8
+                + mixed * 10
+                + pureStacks * 4
+                - complete * 20
+                - empty * 14;
+        return depth + h * 16;
+    }
+
+    private int scoreHidden(int[][] board, int depth) {
+        int minAbove = Integer.MAX_VALUE;
+        int empty = 0, pure = 0, runs = 0;
+        for (int[] tube : board) {
+            if (tube.length == 0) {
+                empty++;
+                continue;
+            }
+            int lastUnknown = -1;
+            for (int j = tube.length - 1; j >= 0; j--) {
+                if (tube[j] == UNKNOWN) {
+                    lastUnknown = j;
+                    break;
+                }
+            }
+            if (lastUnknown >= 0) {
+                int aboveRuns = 0;
+                for (int j = lastUnknown + 1; j < tube.length; j++) {
+                    if (j == lastUnknown + 1 || tube[j] != tube[j - 1]) aboveRuns++;
+                }
+                int cost = aboveRuns * 4 + (tube.length - 1 - lastUnknown);
+                if (cost < minAbove) minAbove = cost;
+            } else if (topRun(tube) == tube.length) {
+                pure++;
+            }
+            for (int j = 0; j < tube.length; j++) {
+                if (tube[j] != UNKNOWN && (j == 0 || tube[j] != tube[j - 1])) runs++;
+            }
+        }
+        int h = (minAbove == Integer.MAX_VALUE ? 0 : minAbove * 8) + runs * 2 - pure * 2 - empty * 4;
+        return depth * 4 + h;
     }
 
     private Move preferredReveal(int[][] board) {
@@ -112,25 +401,64 @@ final class Solver {
         return best;
     }
 
-    private int remainingMoves(int[][] board) {
-        int runs = 0, buriedBalls = 0;
-        for (int[] tube : board) {
-            if (tube.length == 0) continue;
-            runs++;
-            boolean mixed = false;
-            for (int i = 1; i < tube.length; i++) {
-                if (tube[i] != tube[i - 1]) {
-                    runs++;
-                    mixed = true;
-                }
-                if (mixed) buriedBalls++;
-            }
+    private void hashBoard(int[][] board) {
+        long h2 = 0x123456789abcdef0L;
+        for (int i = 0; i < board.length; i++) {
+            int[] tube = board[i];
+            long th = mix64(((long) rules.capacities[i] << 16) ^ tube.length);
+            for (int color : tube) th = mix64(th ^ (color + 0x517cc1b727220a95L));
+            tubeBuf[i] = th;
+            h2 += mix64(th ^ 0x9e3779b97f4a7c15L);
         }
-        // Each move merges at most two color runs. In single-ball mode every
-        // ball above the bottom run must also move at least once.
-        int finalRuns = rules.totals.length;
-        for (int total : rules.totals) finalRuns += Math.max(0, total / rules.capacities[0] - 1);
-        return Math.max(runs - finalRuns, group ? 0 : buriedBalls);
+        Arrays.sort(tubeBuf, 0, board.length);
+        long h1 = 0x76543210fedcba98L;
+        for (int i = 0; i < board.length; i++) {
+            h1 = mix64(h1 ^ tubeBuf[i] ^ (i * 0x9e3779b97f4a7c15L));
+            h2 = mix64(h2 ^ (tubeBuf[i] >>> 1));
+        }
+        hashPair[0] = h1;
+        hashPair[1] = h2;
+    }
+
+    private static long mix64(long z) {
+        z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
+        z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
+        return z ^ (z >>> 31);
+    }
+
+    private static void siftUp(int[] heap, int[] score, int idx) {
+        int node = heap[idx], s = score[node];
+        while (idx > 0) {
+            int p = (idx - 1) >>> 1;
+            int pn = heap[p];
+            if (score[pn] <= s) break;
+            heap[idx] = pn;
+            idx = p;
+        }
+        heap[idx] = node;
+    }
+
+    private static void siftDown(int[] heap, int size, int[] score, int idx) {
+        int node = heap[idx], s = score[node], half = size >>> 1;
+        while (idx < half) {
+            int left = (idx << 1) + 1;
+            int right = left + 1;
+            int best = (right < size && score[heap[right]] < score[heap[left]]) ? right : left;
+            if (s <= score[heap[best]]) break;
+            heap[idx] = heap[best];
+            idx = best;
+        }
+        heap[idx] = node;
+    }
+
+    private static List<Move> reconstruct(int idx, int[] parent, short[] from, short[] to) {
+        ArrayList<Move> moves = new ArrayList<>();
+        while (parent[idx] != -1) {
+            moves.add(new Move(from[idx], to[idx]));
+            idx = parent[idx];
+        }
+        Collections.reverse(moves);
+        return moves;
     }
 
     private static int topRun(int[] tube) {
@@ -147,54 +475,6 @@ final class Solver {
         next[move.to] = Arrays.copyOf(to, to.length + count);
         Arrays.fill(next[move.to], to.length, to.length + count, from[from.length - 1]);
         return next;
-    }
-
-    private boolean visit(int[][] board, int depth) {
-        if (rules.solved(board)) return true;
-        if (depth >= depthLimit || visited.size() >= visitedLimit || System.nanoTime() >= deadline
-                || Thread.currentThread().isInterrupted()) return false;
-        if (rules.hidden == 0 && depthLimit < 180 && depth + remainingMoves(board) > depthLimit) return false;
-        String key = key(board);
-        Integer previous = visited.get(key);
-        if (previous != null && previous <= depth) return false;
-        visited.put(key, depth);
-        // On large boards finish compatible stacks first, leaving more working
-        // space for mixed tubes. Still search all remaining legal moves.
-        boolean prioritize = rules.hidden == 0 && board.length >= 12;
-        return (prioritize && tryMoves(board, depth, Destination.PURE_MERGE))
-                || tryMoves(board, depth, prioritize ? Destination.OTHER_MERGE : Destination.ANY_MERGE)
-                || tryMoves(board, depth, Destination.EMPTY);
-    }
-
-    private boolean tryMoves(int[][] board, int depth, Destination kind) {
-        boolean emptyDestination = kind == Destination.EMPTY;
-        for (int from = 0; from < board.length; from++) {
-            int[] source = board[from];
-            if (source.length == 0 || rules.complete(source, from)) continue;
-
-            BitSet triedEmptySizes = new BitSet();
-            for (int to = 0; to < board.length; to++) {
-                int[] destination = board[to];
-                if (to == from || destination.length == rules.capacities[to] || emptyDestination != (destination.length == 0)) continue;
-                if (emptyDestination && topRun(source) == source.length && rules.capacities[from] == rules.capacities[to]) continue;
-                if (!emptyDestination && destination[destination.length - 1] != source[source.length - 1]) continue;
-                if (kind == Destination.PURE_MERGE || kind == Destination.OTHER_MERGE) {
-                    boolean joinsPureStack = topRun(destination) == destination.length
-                            && topRun(source) <= rules.capacities[to] - destination.length;
-                    if (joinsPureStack != (kind == Destination.PURE_MERGE)) continue;
-                }
-                if (emptyDestination) {
-                    if (triedEmptySizes.get(rules.capacities[to])) continue;
-                    triedEmptySizes.set(rules.capacities[to]);
-                }
-                Move move = new Move(from, to);
-                path.add(move);
-                int[][] next = apply(board, move, group, rules.capacities[to]);
-                if (exposesUnknown(next, from) || visit(next, depth + 1)) return true;
-                path.remove(path.size() - 1);
-            }
-        }
-        return false;
     }
 
     static boolean exposesUnknown(int[][] board, int from) {
@@ -215,16 +495,5 @@ final class Solver {
             }
         }
         return true;
-    }
-
-    private String key(int[][] board) {
-        String[] codes = new String[board.length];
-        for (int i = 0; i < board.length; i++) {
-            StringBuilder code = new StringBuilder().append((char) rules.capacities[i]);
-            for (int color : board[i]) code.append((char) (color + 2));
-            codes[i] = code.toString();
-        }
-        Arrays.sort(codes);
-        return String.join("\0", codes);
     }
 }

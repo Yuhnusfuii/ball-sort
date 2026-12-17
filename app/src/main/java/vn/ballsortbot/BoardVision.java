@@ -63,6 +63,12 @@ final class BoardVision {
         this.hud = locateHud();
     }
 
+    BoardVision(int[] pixels, int height, Hud hud) {
+        this.pixels = pixels;
+        this.height = height;
+        this.hud = hud;
+    }
+
     private Hud locateHud() {
         int sumX = 0, sumY = 0, hits = 0;
         for (int y = 50; y < height / 2; y++) {

@@ -43,7 +43,9 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
           gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $global:LASTEXITCODE = 0
+          if ($releaseExists) {
             Write-Host "Release $tag already exists. Skipping."
             "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {

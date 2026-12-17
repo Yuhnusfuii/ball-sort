@@ -7,6 +7,7 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.HardwareBuffer;
 import android.os.Build;
@@ -16,6 +17,9 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -81,6 +85,8 @@ public final class BotService extends AccessibilityService {
             return;
         }
         if (button != null) return;
+        int width = dp(76);
+        int height = dp(43);
         button = new Button(this);
         button.setAllCaps(false);
         button.setTextSize(14);
@@ -91,15 +97,92 @@ public final class BotService extends AccessibilityService {
             else stop("Đã dừng bot.");
         });
         updateButton();
-        WindowManager.LayoutParams params = new WindowManager.LayoutParams(dp(76), dp(43),
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(width, height,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
-        params.gravity = Gravity.TOP | Gravity.END;
-        params.x = dp(8);
-        params.y = dp(43);
+        params.gravity = Gravity.TOP | Gravity.START;
+        Rect bounds = overlayBounds();
+        int defaultX = Math.max(0, bounds.width() - width - dp(8));
+        int defaultY = dp(43);
+        params.x = clamp(settings.getInt(BotSettings.OVERLAY_X, defaultX), 0, Math.max(0, bounds.width() - width));
+        params.y = clamp(settings.getInt(BotSettings.OVERLAY_Y, defaultY), 0, Math.max(0, bounds.height() - height));
+        button.setOnTouchListener(createOverlayDragListener(params, width, height));
         windows.addView(button, params);
+    }
+
+    private View.OnTouchListener createOverlayDragListener(WindowManager.LayoutParams params, int width, int height) {
+        int touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        return new View.OnTouchListener() {
+            private int startX;
+            private int startY;
+            private float downRawX;
+            private float downRawY;
+            private boolean dragging;
+
+            @Override
+            public boolean onTouch(View view, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN -> {
+                        startX = params.x;
+                        startY = params.y;
+                        downRawX = event.getRawX();
+                        downRawY = event.getRawY();
+                        dragging = false;
+                        view.setPressed(true);
+                        return true;
+                    }
+                    case MotionEvent.ACTION_MOVE -> {
+                        float dx = event.getRawX() - downRawX;
+                        float dy = event.getRawY() - downRawY;
+                        if (!dragging && (dx * dx + dy * dy) > touchSlop * touchSlop) {
+                            dragging = true;
+                            view.setPressed(false);
+                        }
+                        if (dragging && button != null) {
+                            Rect bounds = overlayBounds();
+                            params.x = clamp(Math.round(startX + dx), 0, Math.max(0, bounds.width() - width));
+                            params.y = clamp(Math.round(startY + dy), 0, Math.max(0, bounds.height() - height));
+                            windows.updateViewLayout(button, params);
+                        }
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP -> {
+                        view.setPressed(false);
+                        if (dragging) {
+                            saveOverlayPosition(params.x, params.y);
+                        } else {
+                            view.performClick();
+                        }
+                        return true;
+                    }
+                    case MotionEvent.ACTION_CANCEL -> {
+                        view.setPressed(false);
+                        if (dragging) saveOverlayPosition(params.x, params.y);
+                        return true;
+                    }
+                    default -> {
+                        return false;
+                    }
+                }
+            }
+        };
+    }
+
+    private Rect overlayBounds() {
+        return windows.getCurrentWindowMetrics().getBounds();
+    }
+
+    private void saveOverlayPosition(int x, int y) {
+        settings.edit()
+                .putInt(BotSettings.OVERLAY_X, x)
+                .putInt(BotSettings.OVERLAY_Y, y)
+                .apply();
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     private void removeOverlay() {

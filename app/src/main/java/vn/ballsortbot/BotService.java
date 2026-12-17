@@ -36,16 +36,16 @@ import java.util.concurrent.Future;
 import java.util.function.Consumer;
 
 public final class BotService extends AccessibilityService {
-    private static final long FRAME_DELAY_MS = 180;
+    private static final long FRAME_DELAY_MS = 160;
     private static final long VERIFY_TIMEOUT_MS = 4500;
     private static final long COMPLETION_TIMEOUT_MS = 8000;
-    private static final long STROKE_DURATION_MS = 24;
-    private static final long INTER_TAP_DELAY_MS = 32;
-    private static final int MIN_MOVE_DELAY_MS = 95;
-    private static final int DEFAULT_MOVE_DELAY_MS = 135;
-    private static final int MAX_MOVE_DELAY_MS = 280;
-    private static final int COMPLETION_DELAY_MS = 290;
-    private static final int BURST_LIMIT = 4;
+    private static final long STROKE_DURATION_MS = 22;
+    private static final long INTER_TAP_DELAY_MS = 30;
+    private static final int MIN_MOVE_DELAY_MS = 100;
+    private static final int DEFAULT_MOVE_DELAY_MS = 120;
+    private static final int MAX_MOVE_DELAY_MS = 260;
+    private static final int COMPLETION_DELAY_MS = 240;
+    private static final int BURST_LIMIT = 10;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService captureExecutor = Executors.newSingleThreadExecutor();
@@ -287,7 +287,7 @@ public final class BotService extends AccessibilityService {
                     return;
                 }
                 long frameAge = SystemClock.uptimeMillis() - confirmedAt;
-                if (frameAge <= 150) {
+                if (frameAge <= 1500) {
                     play(run, board, moves, 0, group);
                 } else {
                     main.postDelayed(() -> confirmPlan(run, board, moves, group,
@@ -331,13 +331,14 @@ public final class BotService extends AccessibilityService {
         } else {
             int maxEnd = Math.min(solution.size() - 1, index + BURST_LIMIT - 1);
             int[][] cur = board;
+            boolean hasHidden = run.layout.rules().hidden() > 0;
             for (int k = index; k <= maxEnd; k++) {
                 Solver.Move move = solution.get(k);
                 int capTo = run.layout.tubes().get(move.to()).capacity();
                 cur = Solver.apply(cur, move, plannedGroup, capTo);
                 burstEnd = k;
                 if (Solver.exposesUnknown(cur, move.from())
-                        || run.layout.rules().complete(cur[move.to()], move.to())
+                        || (hasHidden && isMonoFull(cur[move.to()], capTo))
                         || run.layout.rules().solved(cur)) {
                     break;
                 }
@@ -346,10 +347,18 @@ public final class BotService extends AccessibilityService {
             single = Boolean.TRUE.equals(run.group) ? null : expected;
             group = Boolean.FALSE.equals(run.group) ? null : expected;
         }
-        playStep(run, solution, index, index, burstEnd, plannedGroup, single, group);
+        playStep(run, board, solution, index, index, burstEnd, plannedGroup, single, group);
     }
 
-    private void playStep(Run run, List<Solver.Move> solution, int burstStart, int step, int burstEnd,
+    private static boolean isMonoFull(int[] tube, int capacity) {
+        if (tube.length != capacity || tube.length == 0 || tube[0] < 0) return false;
+        for (int i = 1; i < tube.length; i++) {
+            if (tube[i] != tube[0]) return false;
+        }
+        return true;
+    }
+
+    private void playStep(Run run, int[][] curBoard, List<Solver.Move> solution, int burstStart, int step, int burstEnd,
                           boolean plannedGroup, int[][] single, int[][] group) {
         if (active != run) return;
         int balls = Arrays.stream(run.layout.rules().totals()).sum() + run.layout.rules().hidden();
@@ -359,34 +368,43 @@ public final class BotService extends AccessibilityService {
             return;
         }
         Solver.Move move = solution.get(step);
+        int capTo = run.layout.tubes().get(move.to()).capacity();
+        int[][] nextBoard = run.group == null ? null : Solver.apply(curBoard, move, plannedGroup, capTo);
         run.moves++;
         run.lastMove = move;
         boolean finalStep = step == burstEnd;
-        boolean completesTube = finalStep && ((single != null && run.layout.rules().complete(single[move.to()], move.to()))
+        boolean completesTube = nextBoard != null
+                ? run.layout.rules().complete(nextBoard[move.to()], move.to())
+                : ((single != null && run.layout.rules().complete(single[move.to()], move.to()))
                 || (group != null && run.layout.rules().complete(group[move.to()], move.to())));
         long afterDelay;
         if (finalStep) {
-            afterDelay = completesTube ? COMPLETION_DELAY_MS : run.moveDelayMs;
+            afterDelay = completesTube ? COMPLETION_DELAY_MS : run.moveDelayMs + 25L;
         } else {
             Solver.Move nextMove = solution.get(step + 1);
             boolean sharedTube = nextMove.from() == move.from() || nextMove.from() == move.to()
                     || nextMove.to() == move.from() || nextMove.to() == move.to();
-            afterDelay = sharedTube ? run.moveDelayMs + 35L : Math.max(85L, run.moveDelayMs - 20L);
+            if (completesTube) {
+                afterDelay = Math.max(200L, run.moveDelayMs + 85L);
+            } else {
+                afterDelay = sharedTube ? run.moveDelayMs + 25L : run.moveDelayMs;
+            }
         }
         tap(run, move.from(), () -> main.postDelayed(() -> tap(run, move.to(), () ->
                 main.postDelayed(() -> {
                     if (finalStep) {
                         long timeout = completesTube ? COMPLETION_TIMEOUT_MS : VERIFY_TIMEOUT_MS;
                         observe(run, solution, burstEnd, burstEnd > burstStart, plannedGroup,
-                                single, group, SystemClock.uptimeMillis() + timeout, null, !completesTube);
+                                single, group, SystemClock.uptimeMillis() + timeout, null, null, !completesTube);
                     } else {
-                        playStep(run, solution, burstStart, step + 1, burstEnd, plannedGroup, single, group);
+                        playStep(run, nextBoard, solution, burstStart, step + 1, burstEnd, plannedGroup, single, group);
                     }
                 }, afterDelay)), INTER_TAP_DELAY_MS));
     }
 
     private void observe(Run run, List<Solver.Move> solution, int index, boolean wasBurst, boolean plannedGroup,
-                         int[][] single, int[][] group, long deadline, int[][] previous, boolean tuneDelay) {
+                         int[][] single, int[][] group, long deadline, int[][] previous, int[][] mismatchBoard,
+                         boolean tuneDelay) {
         capture(run, run.layout, frame -> {
             int[][] actual = sameDisplay(run, frame) ? frame.reading.board() : null;
             int from = solution.get(index).from();
@@ -396,11 +414,12 @@ public final class BotService extends AccessibilityService {
                     || (groupMatch && Solver.exposesUnknown(group, from));
             boolean matches = singleMatch || groupMatch;
             if (tuneDelay) {
-                run.moveDelayMs = matches ? Math.max(MIN_MOVE_DELAY_MS, run.moveDelayMs - 10)
-                        : Math.min(MAX_MOVE_DELAY_MS, run.moveDelayMs + 35);
+                run.moveDelayMs = matches ? Math.max(MIN_MOVE_DELAY_MS, run.moveDelayMs - 5)
+                        : Math.min(MAX_MOVE_DELAY_MS, run.moveDelayMs + 30);
             }
             // A single-ball reading may be an intermediate frame of a group transfer.
-            boolean needsRepeat = matches && (revealed || run.layout.rules().complete(actual[solution.get(index).to()], solution.get(index).to())
+            boolean needsRepeat = matches && (revealed
+                    || (run.layout.rules().hidden() > 0 && run.layout.rules().complete(actual[solution.get(index).to()], solution.get(index).to()))
                     || (singleMatch && !groupMatch && group != null));
             if (matches && (!needsRepeat || Arrays.deepEquals(previous, actual))) {
                 run.burstRetries = 0;
@@ -416,13 +435,23 @@ public final class BotService extends AccessibilityService {
                 else play(run, actual, solution, index + 1, plannedGroup);
                 return;
             }
+            if (!matches && wasBurst && actual != null && mismatchBoard != null
+                    && Arrays.deepEquals(mismatchBoard, actual) && run.burstRetries < 3) {
+                run.burstRetries++;
+                run.moveDelayMs = Math.min(MAX_MOVE_DELAY_MS, run.moveDelayMs + 30);
+                run.layout = frame.reading.layout();
+                plan(run, actual);
+                return;
+            }
             if (SystemClock.uptimeMillis() < deadline) {
                 int[][] observed = matches ? actual : null;
-                main.postDelayed(() -> observe(run, solution, index, wasBurst, plannedGroup, single, group, deadline, observed, false),
+                int[][] nextMismatch = !matches && actual != null ? actual : null;
+                main.postDelayed(() -> observe(run, solution, index, wasBurst, plannedGroup, single, group,
+                                deadline, observed, nextMismatch, false),
                         FRAME_DELAY_MS);
             } else if (wasBurst && actual != null && run.burstRetries < 3) {
                 run.burstRetries++;
-                run.moveDelayMs = Math.min(MAX_MOVE_DELAY_MS, run.moveDelayMs + 40);
+                run.moveDelayMs = Math.min(MAX_MOVE_DELAY_MS, run.moveDelayMs + 30);
                 run.layout = frame.reading.layout();
                 plan(run, actual);
             } else if (actual == null && (single == null || run.layout.rules().solved(single))

@@ -196,7 +196,7 @@ final class BoardVision {
         for (int i = 0; i < tubes.size(); i++) {
             Tube tube = tubes.get(i);
             int[] balls = board[i];
-            sealed[i] = balls.length == tube.capacity && cork(tube)
+            sealed[i] = balls.length == tube.capacity && balls.length > 0 && balls[0] >= 0 && cork(tube)
                     && Arrays.stream(balls).allMatch(color -> color == balls[0]);
             if (!rim(tube) && !sealed[i] && !coveredRim(tube)) return null;
         }
@@ -222,6 +222,8 @@ final class BoardVision {
         } else {
             int j = 0;
             for (int need : needs) {
+                // A color remembered from an earlier attempt may not be uncovered yet.
+                if (need == 0) continue;
                 while (j < sizes.length && (hidden == 0 ? sizes[j] != need : sizes[j] < need)) j++;
                 if (j == sizes.length) return null;
                 j++;
@@ -244,7 +246,7 @@ final class BoardVision {
                 int length = x - start;
                 if (length < 14 || length > 113) continue;
                 double center = (start + x - 1) / 2.0;
-                if (insideDetectedTube(tubes, center, y, length)) continue;
+                if (insideDetectedTube(tubes, center, y)) continue;
                 Tube detected = null;
                 for (double fraction : WALL_PROBES) {
                     if (detected != null) break;
@@ -272,8 +274,15 @@ final class BoardVision {
         tubes.sort(Comparator.comparingInt(Tube::y));
         for (int start = 0; start < tubes.size();) {
             Tube first = tubes.get(start);
+            double rowBottom = first.y + (21 + 46 * first.capacity) * first.scale;
             int end = start + 1;
-            while (end < tubes.size() && tubes.get(end).y - first.y <= 5 * first.scale) end++;
+            while (end < tubes.size()) {
+                Tube next = tubes.get(end);
+                double nextBottom = next.y + (21 + 46 * next.capacity) * next.scale;
+                if (next.y >= rowBottom - 8 * first.scale) break;
+                if (nextBottom > rowBottom) rowBottom = nextBottom;
+                end++;
+            }
             tubes.subList(start, end).sort(Comparator.comparingDouble(Tube::x));
             start = end;
         }
@@ -308,14 +317,9 @@ final class BoardVision {
     }
 
     private boolean insideDetectedTube(List<Tube> tubes, double x, int y) {
-        return insideDetectedTube(tubes, x, y, -1);
-    }
-
-    private boolean insideDetectedTube(List<Tube> tubes, double x, int y, int length) {
         for (Tube tube : tubes) {
-            boolean matchesLength = length < 0 || (length >= 48 * tube.scale && length <= 72 * tube.scale);
-            if (matchesLength && Math.abs(x - tube.x) < 24 * tube.scale && y >= tube.y - 16 * tube.scale
-                    && y < tube.y + (16 + 46 * tube.capacity) * tube.scale) return true;
+            if (Math.abs(x - tube.x) < 24 * tube.scale && y >= tube.y - 16 * tube.scale
+                    && y < tube.y + (12 + 46 * tube.capacity) * tube.scale) return true;
         }
         return false;
     }
@@ -459,8 +463,8 @@ final class BoardVision {
     private boolean questionBall(Tube tube, int slot) {
         int center = 43 + 46 * (tube.capacity - 1 - slot);
         int neutral = 0, white = 0, samples = 0;
-        for (int dy = -12; dy <= 12; dy += 2) {
-            for (int dx = -12; dx <= 12; dx += 2) {
+        for (int dy = -12; dy <= 12; dy++) {
+            for (int dx = -12; dx <= 12; dx++) {
                 int x = at(tube.x + dx * tube.scale), y = at(tube.y + (center + dy) * tube.scale);
                 if (covered(x, y)) continue;
                 int pixel = rgb(x, y);
@@ -472,7 +476,7 @@ final class BoardVision {
                         && min(pixel) - max(rgb(at(tube.x + 11 * tube.scale), y)) > 50) white++;
             }
         }
-        return neutral > samples * 0.60 && white >= 4;
+        return samples > 0 && neutral > samples * 0.60 && white >= 10;
     }
 
     private boolean fullyCovered(Tube tube, int slot) {
@@ -524,7 +528,7 @@ final class BoardVision {
         return new ColorSample(red / colored, green / colored, blue / colored, overlap);
     }
 
-    private static int closest(ColorSample sample, List<ColorSample> palette) {
+    static int closest(ColorSample sample, List<ColorSample> palette) {
         int match = -1;
         double limit = Double.POSITIVE_INFINITY;
         for (int i = 0; i < palette.size(); i++) {

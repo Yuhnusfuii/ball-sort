@@ -54,6 +54,8 @@ public final class BotService extends AccessibilityService {
     private WindowManager windows;
     private Button button;
     private Run active;
+    /** Colors uncovered under '?' balls, kept across runs of the same level. */
+    private HiddenMemory memory;
     private SharedPreferences settings;
     private final SharedPreferences.OnSharedPreferenceChangeListener settingsListener = (preferences, key) -> {
         if (BotSettings.SHOW_OVERLAY.equals(key)) syncOverlay();
@@ -72,13 +74,53 @@ public final class BotService extends AccessibilityService {
         Solver.Move lastMove;
         String lastCapture = "Chưa đọc màn hình.";
         int[][] lastReadBoard;
+        /** Rules for the board with remembered '?' colors filled in. */
+        Solver.Rules rules;
+        HiddenMemory memory;
+        /** The raw board when this run started and how many balls at the bottom of each tube are untouched. */
+        int[][] runStart;
+        int[] original;
 
         Run(String target) {
             this.target = target;
         }
     }
 
-    private record Frame(BoardVision.Reading reading, int width, int height) {}
+    /**
+     * A captured screen. {@code board} and {@code rules} include colors
+     * remembered for '?' balls; {@code reading} is what the vision saw.
+     */
+    private record Frame(BoardVision.Reading reading, int width, int height, int[][] board, Solver.Rules rules) {
+        Frame(BoardVision.Reading reading, int width, int height) {
+            this(reading, width, height, reading == null ? null : reading.board(),
+                    reading == null ? null : reading.layout().rules());
+        }
+    }
+
+    private static Solver.Rules rules(Run run) {
+        return run.rules != null ? run.rules : run.layout.rules();
+    }
+
+    /** Fills remembered '?' colors into a captured frame. */
+    private static Frame remembered(Run run, Frame frame) {
+        if (frame == null || run.memory == null) return frame;
+        HiddenMemory.View view = run.memory.apply(frame.reading);
+        return new Frame(new BoardVision.Reading(view.layout(), frame.reading.board()), frame.width, frame.height,
+                view.board(), view.rules());
+    }
+
+    /** Learns from a verified frame. Returns the frame to continue with. */
+    private Frame learn(Run run, Frame frame) {
+        if (run.memory == null) return frame;
+        BoardVision.Reading reading = frame.reading;
+        if (run.memory.learn(reading.board(), reading.layout().palette(), run.original, run.runStart)) {
+            return remembered(run, new Frame(reading, frame.width, frame.height));
+        }
+        // A remembered color disagrees with the screen: the memory is from another level.
+        if (memory == run.memory) memory = null;
+        run.memory = null;
+        return new Frame(reading, frame.width, frame.height);
+    }
 
     @Override protected void onServiceConnected() {
         windows = getSystemService(WindowManager.class);
@@ -244,10 +286,18 @@ public final class BotService extends AccessibilityService {
             if (frame != null && previous != null && frame.width == previous.width
                     && frame.height == previous.height
                     && Arrays.deepEquals(frame.reading.board(), previous.reading.board())) {
-                run.layout = frame.reading.layout();
+                memory = HiddenMemory.begin(memory, frame.reading);
+                run.memory = memory;
+                if (memory != null) memory.beginRun(frame.reading);
+                int[][] raw = frame.reading.board();
+                run.runStart = raw;
+                run.original = Arrays.stream(raw).mapToInt(tube -> tube.length).toArray();
+                Frame start = learn(run, remembered(run, frame));
+                run.layout = start.reading.layout();
+                run.rules = start.rules;
                 run.screenWidth = frame.width;
                 run.screenHeight = frame.height;
-                plan(run, frame.reading.board());
+                plan(run, start.board);
             } else if (SystemClock.uptimeMillis() < deadline) {
                 main.postDelayed(() -> readStart(run, deadline, frame), FRAME_DELAY_MS);
             } else {
@@ -258,19 +308,21 @@ public final class BotService extends AccessibilityService {
 
     private void plan(Run run, int[][] board) {
         long confirmedAt = SystemClock.uptimeMillis();
-        if (run.layout.rules().solved(board)) {
-            stop("Đã xếp xong màn này.");
+        Solver.Rules rules = rules(run);
+        if (rules.solved(board)) {
+            finish(run);
             return;
         }
+        long salt = run.memory == null ? 0 : run.memory.attempts();
         cancelSolve();
         activeSolve = solverExecutor.submit(() -> {
             boolean plannedGroup = !Boolean.FALSE.equals(run.group);
             List<Solver.Move> solution;
             try {
-                solution = Solver.solve(board, plannedGroup, run.layout.rules());
+                solution = Solver.solve(board, plannedGroup, rules, salt);
                 if (solution == null && run.group == null && active == run && !Thread.currentThread().isInterrupted()) {
                     plannedGroup = false;
-                    solution = Solver.solve(board, false, run.layout.rules());
+                    solution = Solver.solve(board, false, rules, salt);
                 }
             } catch (RuntimeException error) {
                 main.post(() -> reportAndStop(run, "SOLVER_ERROR",
@@ -283,7 +335,13 @@ public final class BotService extends AccessibilityService {
             main.post(() -> {
                 if (active != run) return;
                 if (moves == null) {
-                    reportAndStop(run, "NO_SOLUTION", "Chưa tìm được lời giải trong giới hạn tìm kiếm.");
+                    if (run.memory != null) {
+                        reportAndStop(run, "HIDDEN_STUCK", "Bị kẹt vì bi ẩn. Đã nhớ " + run.memory.knownCount() + "/"
+                                + run.memory.hiddenCount() + " bi dấu hỏi: bấm chơi lại màn trong game rồi bấm Chạy,"
+                                + " bot sẽ giải tiếp bằng các màu đã biết.");
+                    } else {
+                        reportAndStop(run, "NO_SOLUTION", "Chưa tìm được lời giải trong giới hạn tìm kiếm.");
+                    }
                     return;
                 }
                 long frameAge = SystemClock.uptimeMillis() - confirmedAt;
@@ -309,7 +367,7 @@ public final class BotService extends AccessibilityService {
         capture(run, run.layout, frame -> {
             if (frame == null && SystemClock.uptimeMillis() < deadline) {
                 main.postDelayed(() -> confirmPlan(run, board, moves, group, deadline), FRAME_DELAY_MS);
-            } else if (!sameDisplay(run, frame) || !Arrays.deepEquals(board, frame.reading.board())) {
+            } else if (!sameDisplay(run, frame) || !Arrays.deepEquals(board, frame.board)) {
                 reportAndStop(run, "BOARD_CHANGED", "Không xác nhận được bàn chơi trước khi chạm.");
             } else {
                 play(run, board, moves, 0, group);
@@ -331,7 +389,7 @@ public final class BotService extends AccessibilityService {
         } else {
             int maxEnd = Math.min(solution.size() - 1, index + BURST_LIMIT - 1);
             int[][] cur = board;
-            boolean hasHidden = run.layout.rules().hidden() > 0;
+            boolean hasHidden = rules(run).hidden() > 0;
             for (int k = index; k <= maxEnd; k++) {
                 Solver.Move move = solution.get(k);
                 int capTo = run.layout.tubes().get(move.to()).capacity();
@@ -339,7 +397,7 @@ public final class BotService extends AccessibilityService {
                 burstEnd = k;
                 if (Solver.exposesUnknown(cur, move.from())
                         || (hasHidden && isMonoFull(cur[move.to()], capTo))
-                        || run.layout.rules().solved(cur)) {
+                        || rules(run).solved(cur)) {
                     break;
                 }
             }
@@ -361,7 +419,7 @@ public final class BotService extends AccessibilityService {
     private void playStep(Run run, int[][] curBoard, List<Solver.Move> solution, int burstStart, int step, int burstEnd,
                           boolean plannedGroup, int[][] single, int[][] group) {
         if (active != run) return;
-        int balls = Arrays.stream(run.layout.rules().totals()).sum() + run.layout.rules().hidden();
+        int balls = Arrays.stream(rules(run).totals()).sum() + rules(run).hidden();
         int moveLimit = Math.max(220, 8 * balls);
         if (run.moves >= moveLimit || SystemClock.uptimeMillis() - run.started > Math.max(360_000L, 1800L * moveLimit)) {
             reportAndStop(run, "RUN_LIMIT", "Đã đạt giới hạn thời gian hoặc số lượt chạm.");
@@ -372,11 +430,18 @@ public final class BotService extends AccessibilityService {
         int[][] nextBoard = run.group == null ? null : Solver.apply(curBoard, move, plannedGroup, capTo);
         run.moves++;
         run.lastMove = move;
+        if (run.original != null) {
+            // Balls lifted from this tube are no longer in their starting slots.
+            int left = nextBoard != null ? nextBoard[move.from()].length
+                    : Math.min(single == null ? Integer.MAX_VALUE : single[move.from()].length,
+                    group == null ? Integer.MAX_VALUE : group[move.from()].length);
+            run.original[move.from()] = Math.min(run.original[move.from()], Math.max(0, left));
+        }
         boolean finalStep = step == burstEnd;
         boolean completesTube = nextBoard != null
-                ? run.layout.rules().complete(nextBoard[move.to()], move.to())
-                : ((single != null && run.layout.rules().complete(single[move.to()], move.to()))
-                || (group != null && run.layout.rules().complete(group[move.to()], move.to())));
+                ? rules(run).complete(nextBoard[move.to()], move.to())
+                : ((single != null && rules(run).complete(single[move.to()], move.to()))
+                || (group != null && rules(run).complete(group[move.to()], move.to())));
         long afterDelay;
         if (finalStep) {
             afterDelay = completesTube ? COMPLETION_DELAY_MS : run.moveDelayMs + 25L;
@@ -406,7 +471,7 @@ public final class BotService extends AccessibilityService {
                          int[][] single, int[][] group, long deadline, int[][] previous, int[][] mismatchBoard,
                          boolean tuneDelay) {
         capture(run, run.layout, frame -> {
-            int[][] actual = sameDisplay(run, frame) ? frame.reading.board() : null;
+            int[][] actual = sameDisplay(run, frame) ? frame.board : null;
             int from = solution.get(index).from();
             boolean singleMatch = Solver.matchesMove(single, actual, from);
             boolean groupMatch = Solver.matchesMove(group, actual, from);
@@ -417,22 +482,36 @@ public final class BotService extends AccessibilityService {
                 run.moveDelayMs = matches ? Math.max(MIN_MOVE_DELAY_MS, run.moveDelayMs - 5)
                         : Math.min(MAX_MOVE_DELAY_MS, run.moveDelayMs + 30);
             }
-            // A single-ball reading may be an intermediate frame of a group transfer.
-            boolean needsRepeat = matches && (revealed
-                    || (run.layout.rules().hidden() > 0 && run.layout.rules().complete(actual[solution.get(index).to()], solution.get(index).to()))
+            // A single-ball reading may be an intermediate frame of a group transfer,
+            // and a newly filled tube under '?' may take an extra frame to show its cork.
+            int destIdx = solution.get(index).to();
+            boolean monoFullHidden = rules(run).hidden() > 0
+                    && isMonoFull(actual != null ? actual[destIdx] : new int[0],
+                    run.layout.tubes().get(destIdx).capacity());
+            boolean needsRepeat = matches && (revealed || monoFullHidden
                     || (singleMatch && !groupMatch && group != null));
             if (matches && (!needsRepeat || Arrays.deepEquals(previous, actual))) {
                 run.burstRetries = 0;
-                boolean newSeal = run.layout.rules().hidden() > 0 && !Arrays.equals(run.layout.rules().sealed(),
-                        frame.reading.layout().rules().sealed());
-                run.layout = frame.reading.layout();
-                if (run.layout.rules().solved(actual)) {
-                    stop("Đã xếp xong màn này.");
+                boolean newSeal = rules(run).hidden() > 0 && !Arrays.equals(rules(run).sealed(), frame.rules.sealed());
+                HiddenMemory before = run.memory;
+                Frame verified = learn(run, frame);
+                run.layout = verified.reading.layout();
+                run.rules = verified.rules;
+                if (before != run.memory) {
+                    // The remembered colors were wrong; plan again from what is on screen.
+                    plan(run, verified.board);
+                    return;
+                }
+                if (rules(run).solved(verified.board)) {
+                    finish(run);
                     return;
                 }
                 if (singleMatch != groupMatch) run.group = groupMatch;
-                if (revealed || newSeal || !(plannedGroup ? groupMatch : singleMatch) || index + 1 == solution.size()) plan(run, actual);
-                else play(run, actual, solution, index + 1, plannedGroup);
+                if (revealed || newSeal || !(plannedGroup ? groupMatch : singleMatch) || index + 1 == solution.size()) {
+                    plan(run, verified.board);
+                } else {
+                    play(run, verified.board, solution, index + 1, plannedGroup);
+                }
                 return;
             }
             if (!matches && wasBurst && actual != null && mismatchBoard != null
@@ -440,6 +519,7 @@ public final class BotService extends AccessibilityService {
                 run.burstRetries++;
                 run.moveDelayMs = Math.min(MAX_MOVE_DELAY_MS, run.moveDelayMs + 30);
                 run.layout = frame.reading.layout();
+                run.rules = frame.rules;
                 plan(run, actual);
                 return;
             }
@@ -453,9 +533,10 @@ public final class BotService extends AccessibilityService {
                 run.burstRetries++;
                 run.moveDelayMs = Math.min(MAX_MOVE_DELAY_MS, run.moveDelayMs + 30);
                 run.layout = frame.reading.layout();
+                run.rules = frame.rules;
                 plan(run, actual);
-            } else if (actual == null && (single == null || run.layout.rules().solved(single))
-                    && (group == null || run.layout.rules().solved(group))) {
+            } else if (actual == null && (single == null || rules(run).solved(single))
+                    && (group == null || rules(run).solved(group))) {
                 stop("Đã chạm nước cuối. Xem kết quả trong game.");
             } else {
                 reportAndStop(run, "MOVE_NOT_VERIFIED", "Bàn chơi không khớp sau lượt chạm.");
@@ -529,13 +610,14 @@ public final class BotService extends AccessibilityService {
                 } catch (RuntimeException error) {
                     detail = "Lỗi xử lý ảnh (" + error.getClass().getSimpleName() + ").";
                 }
-                Frame result = frame != null && frame.reading != null ? frame : null;
+                Frame captured = frame != null && frame.reading != null ? frame : null;
                 String observation = detail;
                 main.post(() -> {
                     main.removeCallbacks(timeout);
                     if (!stillInGame(run)) return;
                     run.lastCapture = observation;
-                    if (result != null) run.lastReadBoard = result.reading.board();
+                    Frame result = remembered(run, captured);
+                    if (result != null) run.lastReadBoard = result.board;
                     next.accept(result);
                 });
             }
@@ -586,6 +668,11 @@ public final class BotService extends AccessibilityService {
         }
     }
 
+    private void finish(Run run) {
+        if (memory == run.memory) memory = null;
+        stop("Đã xếp xong màn này.");
+    }
+
     private void stop(String message) {
         active = null;
         cancelSolve();
@@ -609,6 +696,10 @@ public final class BotService extends AccessibilityService {
         }
         if (run.lastReadBoard != null) {
             report.append("\nBàn đọc được gần nhất: ").append(Arrays.deepToString(run.lastReadBoard));
+        }
+        if (run.memory != null) {
+            report.append("\nBi ẩn đã nhớ: ").append(run.memory.knownCount()).append('/')
+                    .append(run.memory.hiddenCount()).append(" · lần thử ").append(run.memory.attempts());
         }
         LastReport.save(this, report.toString());
         stop(message + " Đã lưu báo lỗi trong app.");

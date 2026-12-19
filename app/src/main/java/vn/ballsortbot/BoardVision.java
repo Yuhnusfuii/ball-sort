@@ -8,7 +8,16 @@ import java.util.List;
 final class BoardVision {
     static final int WIDTH = 460;
     private static final double[] WALL_PROBES = {1.0, 0.55, 0.40, 0.75};
-    record Tube(double x, int y, double scale, int capacity) {
+    /**
+     * {@code neon} marks the white-outlined tubes of the dark purple variant.
+     * Both styles share the same proportions: wall centers 48 units apart and
+     * balls 46 units apart, so only the outline test differs.
+     */
+    record Tube(double x, int y, double scale, int capacity, boolean neon) {
+        Tube(double x, int y, double scale, int capacity) { this(x, y, scale, capacity, false); }
+
+        Tube withScale(double scale) { return new Tube(x, y, scale, capacity, neon); }
+
         int tapX() { return (int) Math.round(x); }
         int tapY() { return (int) Math.round(y + (43 + 20 * (capacity - 1)) * scale); }
     }
@@ -135,11 +144,16 @@ final class BoardVision {
 
     Reading read(Layout known) {
         if (height < WIDTH || (known != null && known.height != height)) return null;
+        if (known != null) return read(known, null);
+        Reading classic = read(null, findTubes());
+        return classic != null ? classic : read(null, findNeonTubes());
+    }
+
+    private Reading read(Layout known, List<Tube> found) {
         List<Tube> tubes = new ArrayList<>();
         List<Tube> locked = new ArrayList<>();
         List<ColorSample> palette = known == null ? new ArrayList<>() : new ArrayList<>(known.palette);
         if (known == null) {
-            List<Tube> found = findTubes();
             if (found.size() < 3) return null;
             for (Tube tube : found) {
                 (hasLock(tube) ? locked : tubes).add(tube);
@@ -287,6 +301,84 @@ final class BoardVision {
                 if (detected != null) tubes.add(detected);
             }
         }
+        return arrange(tubes);
+    }
+
+    /**
+     * Finds the white-outlined tubes of the dark purple variant: a thin white
+     * line across the lip, straight white walls and a rounded white bottom.
+     */
+    private List<Tube> findNeonTubes() {
+        List<Tube> tubes = new ArrayList<>();
+        for (int y = height / 16; y < height * 9 / 10; y++) {
+            int x = 0;
+            while (x < WIDTH) {
+                int start = x++;
+                if (!neonPixel(start, y)) continue;
+                while (x < WIDTH && neonPixel(x, y)) x++;
+                int length = x - start;
+                if (length < 14 || length > 113) continue;
+                double center = (start + x - 1) / 2.0;
+                if (insideDetectedTube(tubes, center, y)) continue;
+                Tube detected = detectNeonTube(start, x - 1, y);
+                if (detected != null) tubes.add(detected);
+            }
+        }
+        return arrange(tubes);
+    }
+
+    private Tube detectNeonTube(int start, int end, int y) {
+        double guess = (end - start) / 48.0;
+        double left = 0, right = 0;
+        int rows = 0;
+        for (int dy = 20; dy <= 60; dy += 10) {
+            int row = at(y + dy * guess);
+            double l = neonWall(start, row), r = neonWall(end, row);
+            if (l < 0 || r < 0) return null;
+            left += l;
+            right += r;
+            rows++;
+        }
+        left /= rows;
+        right /= rows;
+        double scale = (right - left) / 48.0;
+        if (scale < 0.25 || Math.abs(scale - guess) > guess * 0.2) return null;
+        double center = (left + right) / 2.0;
+        int maxCapacity = Math.min(12, (int) ((height - y) / (46 * scale)) + 1);
+        Tube probe = new Tube(center, y, scale, 1, true);
+        int gap = 0;
+        for (int dy = 30; dy < 46 * maxCapacity; dy += 4) {
+            if (edge(probe, -24, dy, 3, 0) || edge(probe, 24, dy, 3, 0)) gap = 0;
+            else if (++gap >= 4) {
+                maxCapacity = Math.min(maxCapacity, 1 + dy / 46);
+                break;
+            }
+        }
+        for (int capacity = maxCapacity; capacity >= 1; capacity--) {
+            Tube tube = new Tube(center, y, scale, capacity, true);
+            if (edge(tube, 0, 21 + 46 * capacity, 1, 11) && outline(tube)) return tube;
+        }
+        return null;
+    }
+
+    /** Luminance-weighted center of the white wall near {@code x}, or -1. */
+    private double neonWall(int x, int y) {
+        double weighted = 0, total = 0;
+        for (int px = x - 4; px <= x + 4; px++) {
+            if (!neonPixel(px, y)) continue;
+            int lum = max(rgb(px, y));
+            weighted += px * lum;
+            total += lum;
+        }
+        return total > 0 ? weighted / total : -1;
+    }
+
+    private boolean neonPixel(int x, int y) {
+        int rgb = rgb(x, y);
+        return !covered(x, y) && min(rgb) >= 150 && max(rgb) - min(rgb) <= 45;
+    }
+
+    private List<Tube> arrange(List<Tube> tubes) {
         if (tubes.size() >= 3) {
             double[] widths = tubes.stream().mapToDouble(Tube::scale).sorted().toArray();
             double median = widths[widths.length / 2];
@@ -297,7 +389,7 @@ final class BoardVision {
                 for (int i = 0; i < tubes.size(); i++) {
                     Tube t = tubes.get(i);
                     if (Math.abs(t.scale - boardScale) <= boardScale * 0.05) {
-                        tubes.set(i, new Tube(t.x, t.y, boardScale, t.capacity));
+                        tubes.set(i, t.withScale(boardScale));
                     }
                 }
             }
@@ -411,6 +503,13 @@ final class BoardVision {
     }
 
     private boolean rim(Tube tube) {
+        if (tube.neon) {
+            // The white lip line must span the opening between both walls.
+            for (int dx = -18; dx <= 18; dx += 6) {
+                if (!edge(tube, dx, 0, 0, 3)) return false;
+            }
+            return true;
+        }
         int clear = 0;
         for (int dx = -16; dx <= 16; dx += 8) {
             int pixel = rgb(at(tube.x + dx * tube.scale), at(tube.y + 10 * tube.scale));
@@ -437,6 +536,7 @@ final class BoardVision {
     }
 
     private boolean cork(Tube tube) {
+        if (tube.neon) return false;
         for (int dy : new int[]{-4, 6, 13}) {
             int y = at(tube.y + dy * tube.scale);
             int matches = 0;
@@ -460,13 +560,14 @@ final class BoardVision {
         int ty = (int) Math.ceil(toleranceY * tube.scale);
         for (int ay = y - ty; ay <= y + ty; ay++) {
             for (int ax = x - tx; ax <= x + tx; ax++) {
-                if (gray(ax, ay)) return true;
+                if (tube.neon ? neonPixel(ax, ay) : gray(ax, ay)) return true;
             }
         }
         return false;
     }
 
     private boolean hasLock(Tube tube) {
+        if (tube.neon) return false;
         int white = 0;
         int total = 0;
         int openRows = 0;

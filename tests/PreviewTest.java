@@ -77,6 +77,7 @@ public final class PreviewTest {
             tallAndHidden(ImageIO.read(new File(args[4])), ImageIO.read(new File(args[5])), height);
         }
         if (args.length > 3) adventure(ImageIO.read(new File(args[3])), height);
+        if (args.length > 9) neon(ImageIO.read(new File(args[9])));
         if (args.length > 2) {
             BufferedImage five = ImageIO.read(new File(args[2]));
             int[][] expected = {{0, 1, 2, 2, 2}, {2, 1, 2, 1, 0}, {1, 0, 1, 0, 0}, {}, {}};
@@ -107,6 +108,23 @@ public final class PreviewTest {
                 solve(expected, false, reading.layout().rules());
                 solve(expected, true, reading.layout().rules());
             }
+        }
+    }
+
+    private static void neon(BufferedImage input) {
+        // A different game with the same rules: white tube outlines on a dark purple background.
+        int height = Math.round(BoardVision.WIDTH * input.getHeight() / (float) input.getWidth());
+        int[][] expected = {{0,1,2,3}, {4,4,0,3}, {1,0,2,2}, {2,1,3,1}, {4,0,4,3}, {}, {}};
+        for (double scale : new double[]{1, 0.84, 0.7, 1.11}) {
+            BoardVision frame = vision(scaled(input, height, scale));
+            BoardVision.Reading reading = frame.read(null);
+            require(reading != null && Arrays.deepEquals(expected, reading.board()),
+                    "Read white-outlined tubes at " + scale + ": "
+                            + (reading == null ? "null" : Arrays.deepToString(reading.board())));
+            require(reading.layout().tubes().stream().allMatch(BoardVision.Tube::neon), "Mark white-outlined tubes");
+            require(Arrays.deepEquals(expected, frame.read(reading.layout()).board()), "Reuse white-outlined layout");
+            solve(expected, false, reading.layout().rules());
+            solve(expected, true, reading.layout().rules());
         }
     }
 

@@ -1,6 +1,6 @@
 # Ball Sort Bot
 
-Ứng dụng Android 11+ nhận dạng bàn Ball Sort Classic và màn Adventure có các ống cao thấp khác nhau, rồi chạm vào các ống qua dịch vụ Trợ năng. Mỗi lần bấm **Chạy**, bot chỉ xử lý màn hiện tại. Nếu bot gặp trục trặc, mở **Báo lỗi gần nhất** trong app để xem thông tin đã lưu.
+Ứng dụng Android 11+ nhận dạng bàn Ball Sort Classic và màn Adventure có các ống cao thấp khác nhau, rồi chạm vào các ống qua dịch vụ Trợ năng. Bot cũng nhận ra các game cùng luật có ống viền trắng trên nền tím đậm. Mỗi lần bấm **Chạy**, bot chỉ xử lý màn hiện tại. Nếu bot gặp trục trặc, mở **Báo lỗi gần nhất** trong app để xem thông tin đã lưu.
 
 Bot tự đo sức chứa từng ống. Khi gặp bi dấu hỏi, bot thử nhiều khả năng màu cho các bi còn ẩn để chọn nước lật bi an toàn, đọc màu vừa lộ rồi tính tiếp. Nếu vẫn bị kẹt, bot nhớ màu của mọi bi đã lật, tự bấm nút chơi lại của game rồi giải tiếp bằng các màu đã biết, tối đa 8 lần cho một màn. Màn có bi dấu hỏi vì vậy có thể chạy lâu hơn. Đừng để nút **Chạy** che nút chơi lại.
 

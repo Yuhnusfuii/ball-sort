@@ -29,7 +29,9 @@ import android.widget.Toast;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -46,6 +48,11 @@ public final class BotService extends AccessibilityService {
     private static final int MAX_MOVE_DELAY_MS = 260;
     private static final int COMPLETION_DELAY_MS = 240;
     private static final int BURST_LIMIT = 10;
+    /** Restarts the bot may make by itself while learning a level with '?' balls. */
+    private static final int MAX_AUTO_RESTARTS = 8;
+    private static final long RESTART_SETTLE_MS = 1500;
+    private static final long RESTART_TIMEOUT_MS = 15000;
+    private static final long OVERLAY_RELEASE_MS = 120;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService captureExecutor = Executors.newSingleThreadExecutor();
@@ -56,6 +63,8 @@ public final class BotService extends AccessibilityService {
     private Run active;
     /** Colors uncovered under '?' balls, kept across runs of the same level. */
     private HiddenMemory memory;
+    private int autoRestarts;
+    private WindowManager.LayoutParams overlayParams;
     private SharedPreferences settings;
     private final SharedPreferences.OnSharedPreferenceChangeListener settingsListener = (preferences, key) -> {
         if (BotSettings.SHOW_OVERLAY.equals(key)) syncOverlay();
@@ -80,6 +89,10 @@ public final class BotService extends AccessibilityService {
         /** The raw board when this run started and how many balls at the bottom of each tube are untouched. */
         int[][] runStart;
         int[] original;
+        /** Set when the bot tapped restart and waits for the level to reappear. */
+        boolean expectRestart;
+        /** How often each board with '?' balls was planned, to notice going in circles. */
+        final Map<String, Integer> hiddenPlans = new HashMap<>();
 
         Run(String target) {
             this.target = target;
@@ -90,10 +103,16 @@ public final class BotService extends AccessibilityService {
      * A captured screen. {@code board} and {@code rules} include colors
      * remembered for '?' balls; {@code reading} is what the vision saw.
      */
-    private record Frame(BoardVision.Reading reading, int width, int height, int[][] board, Solver.Rules rules) {
-        Frame(BoardVision.Reading reading, int width, int height) {
+    private record Frame(BoardVision.Reading reading, int width, int height, int[][] board, Solver.Rules rules,
+                         int[] restart) {
+        Frame(BoardVision.Reading reading, int width, int height, int[] restart) {
             this(reading, width, height, reading == null ? null : reading.board(),
-                    reading == null ? null : reading.layout().rules());
+                    reading == null ? null : reading.layout().rules(), restart);
+        }
+
+        /** The frame as the vision read it, without remembered colors. */
+        Frame raw() {
+            return new Frame(reading, width, height, restart);
         }
     }
 
@@ -106,7 +125,7 @@ public final class BotService extends AccessibilityService {
         if (frame == null || run.memory == null) return frame;
         HiddenMemory.View view = run.memory.apply(frame.reading);
         return new Frame(new BoardVision.Reading(view.layout(), frame.reading.board()), frame.width, frame.height,
-                view.board(), view.rules());
+                view.board(), view.rules(), frame.restart);
     }
 
     /** Learns from a verified frame. Returns the frame to continue with. */
@@ -114,12 +133,12 @@ public final class BotService extends AccessibilityService {
         if (run.memory == null) return frame;
         BoardVision.Reading reading = frame.reading;
         if (run.memory.learn(reading.board(), reading.layout().palette(), run.original, run.runStart)) {
-            return remembered(run, new Frame(reading, frame.width, frame.height));
+            return remembered(run, frame.raw());
         }
         // A remembered color disagrees with the screen: the memory is from another level.
         if (memory == run.memory) memory = null;
         run.memory = null;
-        return new Frame(reading, frame.width, frame.height);
+        return frame.raw();
     }
 
     @Override protected void onServiceConnected() {
@@ -163,6 +182,7 @@ public final class BotService extends AccessibilityService {
         params.y = clamp(settings.getInt(BotSettings.OVERLAY_Y, defaultY), 0, Math.max(0, bounds.height() - height));
         button.setOnTouchListener(createOverlayDragListener(params, width, height));
         windows.addView(button, params);
+        overlayParams = params;
     }
 
     private View.OnTouchListener createOverlayDragListener(WindowManager.LayoutParams params, int width, int height) {
@@ -242,6 +262,17 @@ public final class BotService extends AccessibilityService {
         if (button == null) return;
         windows.removeView(button);
         button = null;
+        overlayParams = null;
+    }
+
+    /** Lets taps fall through the Run/Stop button, in case it sits over a game button. */
+    private void setOverlayTouchable(boolean touchable) {
+        if (button == null || overlayParams == null) return;
+        int flags = touchable ? overlayParams.flags & ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                : overlayParams.flags | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        if (flags == overlayParams.flags) return;
+        overlayParams.flags = flags;
+        windows.updateViewLayout(button, overlayParams);
     }
 
     private void updateButton() {
@@ -276,6 +307,7 @@ public final class BotService extends AccessibilityService {
         }
         Run run = new Run(target);
         active = run;
+        autoRestarts = 0;
         updateButton();
         long deadline = SystemClock.uptimeMillis() + VERIFY_TIMEOUT_MS;
         main.postDelayed(() -> readStart(run, deadline, null), 100);
@@ -285,7 +317,8 @@ public final class BotService extends AccessibilityService {
         capture(run, previous == null ? null : previous.reading.layout(), frame -> {
             if (frame != null && previous != null && frame.width == previous.width
                     && frame.height == previous.height
-                    && Arrays.deepEquals(frame.reading.board(), previous.reading.board())) {
+                    && Arrays.deepEquals(frame.reading.board(), previous.reading.board())
+                    && (!run.expectRestart || (memory != null && memory.isRestart(frame.reading)))) {
                 memory = HiddenMemory.begin(memory, frame.reading);
                 run.memory = memory;
                 if (memory != null) memory.beginRun(frame.reading);
@@ -300,6 +333,9 @@ public final class BotService extends AccessibilityService {
                 plan(run, start.board);
             } else if (SystemClock.uptimeMillis() < deadline) {
                 main.postDelayed(() -> readStart(run, deadline, frame), FRAME_DELAY_MS);
+            } else if (run.expectRestart) {
+                reportAndStop(run, "RESTART_FAILED", "Đã bấm chơi lại nhưng màn chơi chưa trở về ban đầu."
+                        + " Hãy chơi lại màn rồi bấm Chạy, bot vẫn nhớ các màu đã lật.");
             } else {
                 reportAndStop(run, "BOARD_NOT_RECOGNIZED", "Chưa nhận ra bàn chơi ổn định.");
             }
@@ -311,6 +347,11 @@ public final class BotService extends AccessibilityService {
         Solver.Rules rules = rules(run);
         if (rules.solved(board)) {
             finish(run);
+            return;
+        }
+        if (rules.hidden() > 0 && run.hiddenPlans.merge(Arrays.deepToString(board), 1, Integer::sum) > 2) {
+            // Going in circles without uncovering anything new counts as stuck.
+            stuck(run);
             return;
         }
         long salt = run.memory == null ? 0 : run.memory.attempts();
@@ -335,13 +376,8 @@ public final class BotService extends AccessibilityService {
             main.post(() -> {
                 if (active != run) return;
                 if (moves == null) {
-                    if (run.memory != null) {
-                        reportAndStop(run, "HIDDEN_STUCK", "Bị kẹt vì bi ẩn. Đã nhớ " + run.memory.knownCount() + "/"
-                                + run.memory.hiddenCount() + " bi dấu hỏi: bấm chơi lại màn trong game rồi bấm Chạy,"
-                                + " bot sẽ giải tiếp bằng các màu đã biết.");
-                    } else {
-                        reportAndStop(run, "NO_SOLUTION", "Chưa tìm được lời giải trong giới hạn tìm kiếm.");
-                    }
+                    if (run.memory != null) stuck(run);
+                    else reportAndStop(run, "NO_SOLUTION", "Chưa tìm được lời giải trong giới hạn tìm kiếm.");
                     return;
                 }
                 long frameAge = SystemClock.uptimeMillis() - confirmedAt;
@@ -361,6 +397,53 @@ public final class BotService extends AccessibilityService {
             task.cancel(true);
             activeSolve = null;
         }
+    }
+
+    /**
+     * Handles a level with '?' balls that cannot be finished from here: taps
+     * the game's restart button and plays again with the colors uncovered so
+     * far. Each attempt uncovers more, until the whole board is known.
+     */
+    private void stuck(Run run) {
+        if (run.memory == null) {
+            reportAndStop(run, "NO_SOLUTION", "Chưa tìm được lời giải trong giới hạn tìm kiếm.");
+            return;
+        }
+        restartLevel(run, SystemClock.uptimeMillis() + VERIFY_TIMEOUT_MS);
+    }
+
+    private void restartLevel(Run run, long deadline) {
+        HiddenMemory known = run.memory;
+        String progress = "Đã nhớ " + known.knownCount() + "/" + known.hiddenCount() + " bi dấu hỏi";
+        if (autoRestarts >= MAX_AUTO_RESTARTS) {
+            reportAndStop(run, "HIDDEN_STUCK", "Vẫn kẹt vì bi ẩn sau " + autoRestarts + " lần chơi lại. " + progress
+                    + ". Bấm chơi lại màn rồi bấm Chạy để thử tiếp.");
+            return;
+        }
+        capture(run, run.layout, frame -> {
+            int[] restart = frame == null ? null : frame.restart;
+            if (restart == null && SystemClock.uptimeMillis() < deadline) {
+                main.postDelayed(() -> restartLevel(run, deadline), FRAME_DELAY_MS);
+                return;
+            }
+            if (restart == null) {
+                reportAndStop(run, "RESTART_NOT_FOUND", "Bị kẹt vì bi ẩn nhưng không thấy nút chơi lại (nếu nút Chạy"
+                        + " đang che nút đó, hãy kéo nó ra chỗ khác). " + progress
+                        + ": bấm chơi lại màn rồi bấm Chạy, bot sẽ giải tiếp bằng các màu đã biết.");
+                return;
+            }
+            autoRestarts++;
+            show("Kẹt vì bi ẩn. " + progress + ". Đang chơi lại màn (lần " + autoRestarts + ")…");
+            dispatchTap(run, restart[0], restart[1], "nút chơi lại", true, () -> main.postDelayed(() -> {
+                if (active != run) return;
+                Run next = new Run(run.target);
+                next.group = run.group;
+                next.moveDelayMs = run.moveDelayMs;
+                next.expectRestart = true;
+                active = next;
+                readStart(next, SystemClock.uptimeMillis() + RESTART_TIMEOUT_MS, null);
+            }, RESTART_SETTLE_MS));
+        });
     }
 
     private void confirmPlan(Run run, int[][] board, List<Solver.Move> moves, boolean group, long deadline) {
@@ -569,26 +652,48 @@ public final class BotService extends AccessibilityService {
             reportAndStop(run, "TUBE_OBSCURED", "Thanh vé đang che điểm chạm của ống.");
             return;
         }
+        dispatchTap(run, tube.tapX(), tapY, "ống " + (index + 1), false, next);
+    }
+
+    /**
+     * Taps a point given in vision coordinates. With {@code passThrough} the
+     * Run/Stop button briefly ignores touches so the tap reaches the game.
+     */
+    private void dispatchTap(Run run, int x, int y, String target, boolean passThrough, Runnable next) {
+        if (!stillInGame(run)) return;
         Path path = new Path();
-        path.moveTo(tube.tapX() * run.screenWidth / (float) BoardVision.WIDTH,
-                tapY * run.screenHeight / (float) run.layout.height());
+        path.moveTo(x * run.screenWidth / (float) BoardVision.WIDTH,
+                y * run.screenHeight / (float) run.layout.height());
         GestureDescription gesture = new GestureDescription.Builder()
                 .addStroke(new GestureDescription.StrokeDescription(path, 0, STROKE_DURATION_MS)).build();
         GestureResultCallback callback = new GestureResultCallback() {
             @Override public void onCompleted(GestureDescription description) {
+                if (passThrough) setOverlayTouchable(true);
                 if (active == run) next.run();
             }
 
             @Override public void onCancelled(GestureDescription description) {
-                reportAndStop(run, "TOUCH_CANCELLED", "Lượt chạm ống " + (index + 1) + " bị gián đoạn.");
+                if (passThrough) setOverlayTouchable(true);
+                reportAndStop(run, "TOUCH_CANCELLED", "Lượt chạm " + target + " bị gián đoạn.");
             }
         };
-        try {
-            if (!dispatchGesture(gesture, callback, main)) {
-                reportAndStop(run, "TOUCH_REJECTED", "Android từ chối chạm ống " + (index + 1) + ".");
+        Runnable send = () -> {
+            if (active != run) return;
+            try {
+                if (!dispatchGesture(gesture, callback, main)) {
+                    if (passThrough) setOverlayTouchable(true);
+                    reportAndStop(run, "TOUCH_REJECTED", "Android từ chối chạm " + target + ".");
+                }
+            } catch (RuntimeException error) {
+                if (passThrough) setOverlayTouchable(true);
+                reportAndStop(run, "TOUCH_ERROR", "Android gặp lỗi khi chạm (" + error.getClass().getSimpleName() + ").");
             }
-        } catch (RuntimeException error) {
-            reportAndStop(run, "TOUCH_ERROR", "Android gặp lỗi khi chạm (" + error.getClass().getSimpleName() + ").");
+        };
+        if (passThrough) {
+            setOverlayTouchable(false);
+            main.postDelayed(send, OVERLAY_RELEASE_MS);
+        } else {
+            send.run();
         }
     }
 
@@ -643,10 +748,10 @@ public final class BotService extends AccessibilityService {
     private Frame decode(Bitmap hardware, BoardVision.Layout layout) {
         int width = hardware.getWidth(), height = hardware.getHeight();
         try {
-            if (height <= width) return new Frame(null, width, height);
+            if (height <= width) return new Frame(null, width, height, null);
             int scaledHeight = Math.round(height * BoardVision.WIDTH / (float) width);
             Bitmap readable = hardware.copy(Bitmap.Config.ARGB_8888, false);
-            if (readable == null) return new Frame(null, width, height);
+            if (readable == null) return new Frame(null, width, height, null);
             try {
                 Bitmap resized = Bitmap.createScaledBitmap(readable, BoardVision.WIDTH, scaledHeight, true);
                 try {
@@ -656,7 +761,7 @@ public final class BotService extends AccessibilityService {
                             ? new BoardVision(pixels, scaledHeight)
                             : new BoardVision(pixels, scaledHeight, layout.hud());
                     BoardVision.Reading reading = vision.read(layout);
-                    return new Frame(reading, width, height);
+                    return new Frame(reading, width, height, vision.restartButton());
                 } finally {
                     if (resized != readable) resized.recycle();
                 }
@@ -675,6 +780,7 @@ public final class BotService extends AccessibilityService {
 
     private void stop(String message) {
         active = null;
+        setOverlayTouchable(true);
         cancelSolve();
         main.removeCallbacksAndMessages(null);
         updateButton();
@@ -699,7 +805,8 @@ public final class BotService extends AccessibilityService {
         }
         if (run.memory != null) {
             report.append("\nBi ẩn đã nhớ: ").append(run.memory.knownCount()).append('/')
-                    .append(run.memory.hiddenCount()).append(" · lần thử ").append(run.memory.attempts());
+                    .append(run.memory.hiddenCount()).append(" · lần thử ").append(run.memory.attempts())
+                    .append(" · tự chơi lại ").append(autoRestarts).append(" lần");
         }
         LastReport.save(this, report.toString());
         stop(message + " Đã lưu báo lỗi trong app.");

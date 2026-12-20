@@ -576,12 +576,16 @@ public final class BotService extends AccessibilityService {
                 else run.slowDown();
             }
             // A single-ball reading may be an intermediate frame of a group transfer,
-            // and a newly filled tube under '?' may take an extra frame to show its cork.
+            // and a newly filled tube under '?' may take an extra frame to show its cork
+            // (the white-outlined game has no corks). A revealed ball is read again only
+            // when its color is new: a mid-flip frame rarely matches a known color, and
+            // a wrong reading is corrected by the next verification anyway.
             int destIdx = solution.get(index).to();
-            boolean monoFullHidden = rules(run).hidden() > 0
+            boolean monoFullHidden = !run.slow && rules(run).hidden() > 0
                     && isMonoFull(actual != null ? actual[destIdx] : new int[0],
                     run.layout.tubes().get(destIdx).capacity());
-            boolean needsRepeat = matches && (revealed || monoFullHidden
+            boolean newColor = revealed && frame.reading.layout().palette().size() > run.layout.palette().size();
+            boolean needsRepeat = matches && (newColor || monoFullHidden
                     || (singleMatch && !groupMatch && group != null));
             if (matches && (!needsRepeat || Arrays.deepEquals(previous, actual))) {
                 run.burstRetries = 0;

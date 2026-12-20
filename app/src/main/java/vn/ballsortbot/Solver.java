@@ -545,7 +545,7 @@ final class Solver {
     private static final int SAMPLE_POOL = 24;
     private static final int SAMPLE_COUNT = 16;
     private static final int SAMPLE_NODES = 6_000;
-    private static final long SAMPLE_BUDGET_NS = 380_000_000L;
+    private static final long SAMPLE_BUDGET_NS = 300_000_000L;
 
     /**
      * Chooses the next reveal plan by sampling colors for the '?' balls that are
@@ -602,6 +602,7 @@ final class Solver {
                 candidate.trials++;
                 if (quickSolve(fill(candidate.board, start, samples.get(s)), budgetEnd, false) != null) candidate.wins++;
             }
+            if (s + 1 >= 8 && unbeaten(alive)) break;
             if ((s + 1) % 8 == 0 && alive.size() > 6) {
                 alive = new ArrayList<>(alive);
                 alive.sort((x, y) -> compareCandidates(y, x));
@@ -614,6 +615,18 @@ final class Solver {
             if (best == null || compareCandidates(candidate, best) > 0) best = candidate;
         }
         return best == null || best.wins == 0 ? null : best.moves;
+    }
+
+    /**
+     * Whether the leading plan has solved every sampled world so far. Ties are
+     * already broken by the heuristic, and more samples rarely change the choice.
+     */
+    private static boolean unbeaten(List<Candidate> alive) {
+        Candidate best = null;
+        for (Candidate c : alive) {
+            if (c.trials > 0 && (best == null || compareCandidates(c, best) > 0)) best = c;
+        }
+        return best != null && best.wins == best.trials;
     }
 
     private static int compareCandidates(Candidate a, Candidate b) {

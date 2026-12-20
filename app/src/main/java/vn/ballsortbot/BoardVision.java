@@ -101,38 +101,6 @@ final class BoardVision {
         return new Hud(x, at((double) sumY / hits), x / 129.0);
     }
 
-    /**
-     * Returns the center of the restart button (blue, with white circular
-     * arrows, fourth in the top bar) or null when it cannot be confirmed.
-     * Its position is fixed relative to the coin and ticket counters.
-     */
-    int[] restartButton() {
-        if (hud == null) return null;
-        double s = hud.scale;
-        int cx = at(hud.x + 227 * s), cy = at(hud.y - 111 * s);
-        int blue = 0, white = 0, total = 0;
-        for (int dy = -20; dy <= 20; dy += 2) {
-            for (int dx = -20; dx <= 20; dx += 2) {
-                int pixel = rgb(at(cx + dx * s), at(cy + dy * s));
-                total++;
-                if (blueButton(pixel)) blue++;
-                else if (min(pixel) > 200) white++;
-            }
-        }
-        // Neighboring buttons are separated by the dark background.
-        for (int side : new int[]{-1, 1}) {
-            for (int dy = -12; dy <= 12; dy += 6) {
-                if (blueButton(rgb(at(cx + side * 34 * s), at(cy + dy * s)))) return null;
-            }
-        }
-        return blue > total * 0.45 && white >= 8 && white < total * 0.3 ? new int[]{cx, cy} : null;
-    }
-
-    private static boolean blueButton(int rgb) {
-        int red = (rgb >> 16) & 255, blue = rgb & 255;
-        return blue - red > 60 && blue > 150;
-    }
-
     private static boolean greenButton(int rgb) {
         int g = (rgb >> 8) & 255;
         return g > 105 && g - ((rgb >> 16) & 255) > 65 && g - (rgb & 255) > 65;

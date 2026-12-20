@@ -396,7 +396,7 @@ final class Solver {
         int startEmpty = countEmpty(start);
         int[] caps = rules.capacities;
         int[] totals = rules.totals;
-        long hiddenDeadline = System.nanoTime() + 240_000_000L;
+        long hiddenDeadline = System.nanoTime() + 150_000_000L;
 
         // Consolidate a pure stack onto another pure tube immediately to free workspace cleanly.
         for (int from = 0; from < n; from++) {
@@ -542,10 +542,10 @@ final class Solver {
         }
     }
 
-    private static final int SAMPLE_POOL = 40;
-    private static final int SAMPLE_COUNT = 24;
+    private static final int SAMPLE_POOL = 24;
+    private static final int SAMPLE_COUNT = 16;
     private static final int SAMPLE_NODES = 6_000;
-    private static final long SAMPLE_BUDGET_NS = 900_000_000L;
+    private static final long SAMPLE_BUDGET_NS = 380_000_000L;
 
     /**
      * Chooses the next reveal plan by sampling colors for the '?' balls that are

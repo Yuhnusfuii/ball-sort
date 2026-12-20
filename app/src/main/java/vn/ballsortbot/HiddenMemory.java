@@ -78,25 +78,6 @@ final class HiddenMemory {
         return count;
     }
 
-    /**
-     * Whether a reading shows this level back at its start: the same tubes
-     * with '?' balls in exactly the remembered slots. Used after the bot taps
-     * the restart button itself, so the visible colors are not compared here;
-     * if the game reshuffled them, learning finds a contradiction instead.
-     */
-    boolean isRestart(BoardVision.Reading reading) {
-        if (!sameTubes(reading.layout())) return false;
-        int[][] board = reading.board();
-        for (int i = 0; i < board.length; i++) {
-            if (board[i].length != countSlots(i)) return false;
-            for (int j = 0; j < hidden[i].length; j++) {
-                boolean unknown = j < board[i].length && board[i][j] == Solver.UNKNOWN;
-                if (unknown != hidden[i][j]) return false;
-            }
-        }
-        return true;
-    }
-
     private boolean sameTubes(BoardVision.Layout layout) {
         if (layout.height() != height || layout.tubes().size() != tubes.size()) return false;
         for (int i = 0; i < tubes.size(); i++) {

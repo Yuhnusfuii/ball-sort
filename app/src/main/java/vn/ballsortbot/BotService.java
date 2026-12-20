@@ -28,10 +28,12 @@ import android.widget.Toast;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -69,6 +71,14 @@ public final class BotService extends AccessibilityService {
     private final ExecutorService captureExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService solverExecutor = Executors.newSingleThreadExecutor();
     private volatile Future<?> activeSolve;
+    /**
+     * Plans computed ahead, while the taps of a burst are still running, for
+     * each color a '?' ball about to be uncovered could turn out to be.
+     */
+    private final ExecutorService speculationExecutor = Executors.newSingleThreadExecutor();
+    private final Map<String, List<Solver.Move>> speculated = new ConcurrentHashMap<>();
+    private volatile Future<?> speculation;
+    private volatile String speculating;
     private WindowManager windows;
     private Button button;
     private Run active;
@@ -400,6 +410,85 @@ public final class BotService extends AccessibilityService {
             return;
         }
         long salt = run.memory == null ? 0 : run.memory.attempts();
+        String key = planKey(board, rules, !Boolean.FALSE.equals(run.group), salt);
+        if (speculated.containsKey(key) || (key.equals(speculating) && speculation != null && !speculation.isDone())) {
+            awaitSpeculation(run, board, key, confirmedAt);
+            return;
+        }
+        solve(run, board, rules, salt, confirmedAt);
+    }
+
+    private static String planKey(int[][] board, Solver.Rules rules, boolean group, long salt) {
+        return Arrays.deepToString(board) + Arrays.toString(rules.capacities()) + Arrays.toString(rules.totals())
+                + rules.hidden() + Arrays.toString(rules.sealed()) + group + salt;
+    }
+
+    /** Uses a plan computed ahead, waiting briefly when it is still being computed. */
+    private void awaitSpeculation(Run run, int[][] board, String key, long confirmedAt) {
+        if (active != run) return;
+        List<Solver.Move> moves = speculated.get(key);
+        if (moves != null) {
+            cancelSpeculation();
+            play(run, board, moves, 0, !Boolean.FALSE.equals(run.group));
+        } else if (key.equals(speculating) && speculation != null && !speculation.isDone()
+                && SystemClock.uptimeMillis() - confirmedAt < 2500) {
+            main.postDelayed(() -> awaitSpeculation(run, board, key, confirmedAt), 15);
+        } else {
+            solve(run, board, rules(run), run.memory == null ? 0 : run.memory.attempts(), confirmedAt);
+        }
+    }
+
+    /**
+     * Starts planning for the board after the burst ends by uncovering a '?'
+     * at the top of {@code tube}, once for each color it may turn out to be,
+     * most likely first. The real reading then usually finds its plan ready.
+     */
+    private void speculate(Run run, int[][] expected, int tube, boolean group) {
+        cancelSpeculation();
+        Solver.Rules rules = rules(run);
+        if (rules.hidden() == 0) return;
+        long salt = run.memory == null ? 0 : run.memory.attempts();
+        int[] totals = rules.totals();
+        int largest = Arrays.stream(rules.capacities()).max().orElse(0);
+        List<Integer> colors = new ArrayList<>();
+        for (int c = 0; c < totals.length; c++) if (totals[c] < largest) colors.add(c);
+        colors.sort((a, b) -> Integer.compare(totals[a], totals[b]));
+        colors.add(totals.length);
+        int top = expected[tube].length - 1;
+        speculation = speculationExecutor.submit(() -> {
+            for (int color : colors) {
+                if (active != run || Thread.currentThread().isInterrupted()) return;
+                int[][] board = expected.clone();
+                board[tube] = expected[tube].clone();
+                board[tube][top] = color;
+                int[] counts = Arrays.copyOf(totals, Math.max(totals.length, color + 1));
+                counts[color]++;
+                Solver.Rules next = new Solver.Rules(rules.capacities(), counts, rules.hidden() - 1, rules.sealed());
+                String key = planKey(board, next, group, salt);
+                speculating = key;
+                try {
+                    List<Solver.Move> moves = Solver.solve(board, group, next, salt);
+                    if (moves != null && !moves.isEmpty() && !Thread.currentThread().isInterrupted()) {
+                        speculated.put(key, moves);
+                    }
+                } catch (RuntimeException ignored) {
+                    // The real reading is planned normally instead.
+                }
+            }
+            speculating = null;
+        });
+    }
+
+    private void cancelSpeculation() {
+        Future<?> task = speculation;
+        if (task != null) task.cancel(true);
+        speculation = null;
+        speculating = null;
+        speculated.clear();
+    }
+
+    private void solve(Run run, int[][] board, Solver.Rules rules, long salt, long confirmedAt) {
+        cancelSpeculation();
         cancelSolve();
         activeSolve = solverExecutor.submit(() -> {
             boolean plannedGroup = !Boolean.FALSE.equals(run.group);
@@ -488,11 +577,11 @@ public final class BotService extends AccessibilityService {
                 int capTo = run.layout.tubes().get(move.to()).capacity();
                 cur = Solver.apply(cur, move, plannedGroup, capTo);
                 burstEnd = k;
-                if (Solver.exposesUnknown(cur, move.from())
-                        || (hasHidden && isMonoFull(cur[move.to()], capTo))
-                        || rules(run).solved(cur)) {
+                if (Solver.exposesUnknown(cur, move.from())) {
+                    speculate(run, cur, move.from(), plannedGroup);
                     break;
                 }
+                if ((hasHidden && isMonoFull(cur[move.to()], capTo)) || rules(run).solved(cur)) break;
             }
             expected = cur;
             single = Boolean.TRUE.equals(run.group) ? null : expected;
@@ -660,6 +749,7 @@ public final class BotService extends AccessibilityService {
         next.slowDown();
         active = next;
         cancelSolve();
+        cancelSpeculation();
         setOverlayTouchable(true);
         main.postDelayed(() -> resync(next, SystemClock.uptimeMillis() + RESYNC_TIMEOUT_MS, null),
                 Math.min(2500L, 300L * next.failures));
@@ -857,6 +947,7 @@ public final class BotService extends AccessibilityService {
         active = null;
         setOverlayTouchable(true);
         cancelSolve();
+        cancelSpeculation();
         main.removeCallbacksAndMessages(null);
         updateButton();
         show(message);
@@ -905,6 +996,7 @@ public final class BotService extends AccessibilityService {
         main.removeCallbacksAndMessages(null);
         captureExecutor.shutdownNow();
         solverExecutor.shutdownNow();
+        speculationExecutor.shutdownNow();
         if (settings != null) settings.unregisterOnSharedPreferenceChangeListener(settingsListener);
         removeOverlay();
         super.onDestroy();
